@@ -1,8 +1,10 @@
 """GitHub scraper implementation."""
 
+import asyncio
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional
+from bs4 import BeautifulSoup
 import httpx
 
 from .base import BaseScraper, FetchResult
@@ -56,6 +58,9 @@ class GitHubScraper(BaseScraper):
                 await result.collect(source.username, self._fetch_user_events(source, since))
             elif source.type == "repo_releases" and source.owner and source.repo:
                 await result.collect(f"{source.owner}/{source.repo}", self._fetch_repo_releases(source, since))
+            elif source.type == "trending":
+                label = f"trending:{source.language}" if source.language else "trending"
+                await result.collect(label, self._fetch_trending(source))
             else:
                 result.fail(source.username or source.repo or source.type, ValueError("Invalid GitHub source configuration"))
 
@@ -212,3 +217,124 @@ class GitHubScraper(BaseScraper):
             ))
 
         return items
+
+    async def _fetch_trending(self, source: GitHubSourceConfig) -> List[ContentItem]:
+        """抓取 GitHub Trending 页面上的热门开源项目。"""
+        lang = (source.language or "").strip().lstrip("/")
+        base = f"https://github.com/trending/{lang}" if lang else "https://github.com/trending"
+        params = {"since": source.since or "daily"}
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,*/*",
+        }
+        response = await self.client.get(
+            base, params=params, headers=headers, follow_redirects=True
+        )
+        response.raise_for_status()
+
+        soup = BeautifulSoup(response.text, "html.parser")
+        now = datetime.now(timezone.utc)
+        items: List[ContentItem] = []
+
+        for rank, article in enumerate(soup.select("article.Box-row")[: source.fetch_limit], 1):
+            link = article.select_one("h2 a")
+            if not link:
+                continue
+            href = str(link.get("href") or "").strip()
+            full_name = href.strip("/")
+            if not full_name or "/" not in full_name:
+                continue
+
+            desc_el = article.select_one("p")
+            description = desc_el.get_text(" ", strip=True) if desc_el else ""
+
+            lang_el = article.select_one('span[itemprop="programmingLanguage"]')
+            language = lang_el.get_text(strip=True) if lang_el else ""
+
+            stars_el = article.select_one('a[href$="/stargazers"]')
+            stars = stars_el.get_text(" ", strip=True) if stars_el else ""
+
+            today_el = article.select_one("span.d-inline-block.float-sm-right")
+            stars_today = today_el.get_text(" ", strip=True) if today_el else ""
+
+            meta_parts = []
+            if language:
+                meta_parts.append(f"Language: {language}")
+            if stars:
+                meta_parts.append(f"Stars: {stars}")
+            if stars_today:
+                meta_parts.append(stars_today)
+
+            content_lines = []
+            if description:
+                content_lines.append(description)
+            if meta_parts:
+                content_lines.append(" | ".join(meta_parts))
+
+            title = f"{full_name} ({stars_today})" if stars_today else full_name
+            owner = full_name.split("/", 1)[0]
+            items.append(
+                ContentItem(
+                    id=self._generate_id("github", "trending", full_name),
+                    source_type=SourceType.GITHUB,
+                    title=title,
+                    url=f"https://github.com/{full_name}",
+                    content="\n\n".join(content_lines),
+                    author=owner,
+                    published_at=now,
+                    profile=source.profile,
+                    metadata={
+                        "type": "trending",
+                        "rank": rank,
+                        "repo": full_name,
+                        "language": language or None,
+                        "stars": stars or None,
+                        "stars_today": stars_today or None,
+                        "since": source.since,
+                        "category": source.category,
+                    },
+                )
+            )
+
+        await self._enrich_trending_readmes(items, headers)
+        return items
+
+    async def _enrich_trending_readmes(
+        self, items: List[ContentItem], headers: dict
+    ) -> None:
+        """并发抓取 Trending 项目的 README 详细介绍并追加到正文。"""
+        if not items:
+            return
+        sem = asyncio.Semaphore(5)
+
+        async def _fetch_one(item: ContentItem) -> None:
+            async with sem:
+                try:
+                    resp = await self.client.get(
+                        str(item.url), headers=headers, follow_redirects=True
+                    )
+                    resp.raise_for_status()
+                except Exception:
+                    return
+            soup = BeautifulSoup(resp.text, "html.parser")
+            readme_el = soup.select_one("article.markdown-body")
+            if not readme_el:
+                return
+            readme_text = readme_el.get_text("\n", strip=True)
+            # 折叠连续空行并限制长度，保持可读性
+            lines = [line.strip() for line in readme_text.splitlines() if line.strip()]
+            cleaned = "\n".join(lines)
+            if not cleaned:
+                return
+            if len(cleaned) > 2000:
+                cleaned = cleaned[:1997] + "..."
+            item.content = (
+                f"{item.content}\n\n--- README ---\n{cleaned}"
+                if item.content
+                else cleaned
+            )
+
+        await asyncio.gather(*(_fetch_one(it) for it in items), return_exceptions=True)

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import shlex
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -12,6 +13,12 @@ from rich.console import Console
 from ._cli import add_data_dir_arguments, add_log_level_argument
 from .console_icons import get_icons
 from .logging_config import configure_logging
+from .item_dump import (
+    print_fetch_report,
+    print_items,
+    write_items_html,
+    write_items_jsonl,
+)
 from .storage.manager import ConfigError, StorageManager
 from .orchestrator import HorizonOrchestrator
 from .collection_window import collection_hours
@@ -53,6 +60,11 @@ def main():
 
     parser = argparse.ArgumentParser(description="Horizon - AI-Driven Information Aggregation System")
     parser.add_argument("--hours", type=_hours_argument, help="Force fetch from last N hours")
+    parser.add_argument(
+        "--dump-items",
+        action="store_true",
+        help="Fetch only, print every item, write output/items-*.jsonl, skip AI stages",
+    )
     add_data_dir_arguments(parser)
     add_log_level_argument(parser)
     args = parser.parse_args()
@@ -121,6 +133,29 @@ def main():
             sys.exit(2)
 
         orchestrator = HorizonOrchestrator(config, storage, console=console)
+
+        if args.dump_items:
+            since = datetime.now(timezone.utc) - timedelta(hours=window)
+            items = asyncio.run(orchestrator.fetch_all_sources(since))
+            report = orchestrator.last_fetch_report
+            print_fetch_report(report, console)
+            print_items(items, console)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            output_path = Path("output") / f"items-{stamp}.jsonl"
+            written = write_items_jsonl(items, output_path)
+            html_path = write_items_html(
+                items,
+                report,
+                output_path.with_suffix(".html"),
+                window_hours=window,
+                jsonl_name=output_path.name,
+            )
+            console.print(
+                f"\n[bold]{written} items written to {output_path}[/bold]\n"
+                f"[bold]HTML report: {html_path}[/bold]"
+            )
+            sys.exit(1 if report and report.all_failed else 0)
+
         asyncio.run(orchestrator.run(force_hours=window))
 
     except KeyboardInterrupt:

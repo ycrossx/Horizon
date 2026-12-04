@@ -256,10 +256,13 @@ class AIConfig(BaseModel):
 class GitHubSourceConfig(BaseModel):
     """GitHub source configuration."""
 
-    type: str  # "user_events", "repo_releases", etc.
+    type: str  # "user_events", "repo_releases", "trending"
     username: Optional[str] = None
     owner: Optional[str] = None
     repo: Optional[str] = None
+    language: Optional[str] = None
+    since: str = "daily"  # "daily", "weekly", "monthly" (for trending)
+    fetch_limit: int = 25
     enabled: bool = True
     category: Optional[str] = None
     profile: ProfileRoute = None
@@ -377,6 +380,9 @@ class TelegramConfig(BaseModel):
 
     enabled: bool = True
     channels: List[TelegramChannelConfig] = Field(default_factory=list)
+    # Fall back to a public RSS bridge when t.me is unreachable. It reads the
+    # same public preview, so no account or bot token is involved.
+    mirror_fallback: bool = True
 
 
 class TwitterConfig(BaseModel):
@@ -641,6 +647,16 @@ class DigestConfig(BaseModel):
         return value
 
 
+class NetworkConfig(BaseModel):
+    """Outbound HTTP settings.
+
+    An explicit proxy takes precedence over HTTP(S)_PROXY environment
+    variables, which launchers such as sandboxes may inject and override.
+    """
+
+    proxy: Optional[str] = None
+
+
 class Config(BaseModel):
     """Main configuration model."""
 
@@ -648,6 +664,7 @@ class Config(BaseModel):
 
     ai: AIConfig
     sources: SourcesConfig
+    network: Optional[NetworkConfig] = None
     collection: CollectionConfig = Field(default_factory=CollectionConfig)
     digest: DigestConfig = Field(default_factory=DigestConfig)
     processing: ProcessingConfig = Field(default_factory=ProcessingConfig)

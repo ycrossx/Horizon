@@ -192,3 +192,34 @@ def test_non_string_article_fields_do_not_discard_valid_siblings() -> None:
     result = asyncio.run(scraper.fetch(SINCE))
     assert result.status == "success"
     assert [item.title for item in result.items] == [good["title"]]
+
+
+def test_rate_limit_429_retries_then_succeeds(monkeypatch) -> None:
+    import src.scrapers.gdelt as gdelt_mod
+
+    sleep_calls: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleep_calls.append(seconds)
+
+    monkeypatch.setattr(gdelt_mod.asyncio, "sleep", fake_sleep)
+
+    rate_limited = MagicMock()
+    rate_limited.status_code = 429
+    rate_limited.headers = {}
+
+    ok_resp = MagicMock()
+    ok_resp.status_code = 200
+    ok_resp.headers = {}
+    ok_resp.raise_for_status.return_value = None
+    ok_resp.json.return_value = _articles_payload()
+
+    client = AsyncMock()
+    client.get.side_effect = [rate_limited, ok_resp]
+
+    scraper = GDELTScraper(GDELTConfig(enabled=True, query="ai"), client)
+    result = asyncio.run(scraper.fetch(SINCE))
+    assert result.status == "success"
+    assert len(result.items) == 2
+    assert sleep_calls == [6]
+

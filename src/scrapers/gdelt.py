@@ -20,6 +20,7 @@ Design notes:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any, List, Optional
@@ -94,9 +95,29 @@ class GDELTScraper(BaseScraper):
             params["startdatetime"] = since_utc.strftime("%Y%m%d%H%M%S")
             params["enddatetime"] = now_utc.strftime("%Y%m%d%H%M%S")
 
-        response = await self.client.get(
-            self.BASE_URL, params=params, follow_redirects=True
-        )
+        response = None
+        max_retries = 2
+        for attempt in range(max_retries + 1):
+            response = await self.client.get(
+                self.BASE_URL, params=params, follow_redirects=True
+            )
+            if response.status_code != 429 or attempt == max_retries:
+                break
+            # GDELT DOC API 限制同一 IP 每 5 秒最多 1 次请求
+            retry_after_raw = response.headers.get("Retry-After")
+            try:
+                wait_seconds = max(6, int(retry_after_raw)) if retry_after_raw else 6
+            except (TypeError, ValueError):
+                wait_seconds = 6
+            logger.warning(
+                "GDELT rate limited (429), retrying in %ds (attempt %d/%d)",
+                wait_seconds,
+                attempt + 1,
+                max_retries,
+            )
+            await asyncio.sleep(wait_seconds)
+
+        assert response is not None
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):

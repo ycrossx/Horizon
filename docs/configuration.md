@@ -31,6 +31,20 @@ mkdir -p /etc/horizon
 cp data/config.example.json /etc/horizon/config.json
 ```
 
+## Network Proxy
+
+Sources that are unreachable from your network (Reddit, Google News, Telegram, X) can be routed through an HTTP proxy. Set it explicitly so launchers that inject `HTTP_PROXY` cannot override it:
+
+```json
+{
+  "network": {
+    "proxy": "http://127.0.0.1:7890"
+  }
+}
+```
+
+The value is passed to every outbound request Horizon makes. When the section is absent or `proxy` is `null`, standard `HTTP_PROXY` / `HTTPS_PROXY` environment variables apply as before.
+
 ## Interactive Wizard
 
 `horizon-wizard` asks about your interests and generates `data/config.json` from matched presets and, optionally, AI recommendations:
@@ -508,6 +522,7 @@ Telegram scraping uses the public web preview at `https://t.me/s/<channel>`, so 
 - `channel` — Telegram channel username only, without `@` or the full `https://t.me/` URL
 - `fetch_limit` — maximum number of recent messages to inspect per channel per run (default: `20`)
 - `category` — optional tag for balanced digest grouping (e.g., `"ai-news"`, `"finance"`)
+- `mirror_fallback` — when `true` (default), fall back to a public RSS bridge (`tg.i-c-a.su`) if every `t.me` endpoint is unreachable; it reads the same public preview and needs no credentials. Set to `false` to avoid the third-party hop
 
 ### Twitter
 

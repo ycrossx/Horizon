@@ -26,10 +26,12 @@ Design notes:
 
 from __future__ import annotations
 
+import asyncio
 import calendar
 import hashlib
 import logging
 import math
+import os
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, List, Optional
@@ -38,7 +40,17 @@ import feedparser
 import httpx
 
 from .base import BaseScraper, FetchResult
-from ..models import ContentItem, GoogleNewsConfig, SourceType
+from ..extractors.trafilatura import TrafilaturaExtractor, _extract_text
+from ..models import ContentItem, GoogleNewsConfig, SourceType, TrafilaturaExtractorConfig
+
+try:
+    from playwright.async_api import async_playwright
+
+    PLAYWRIGHT_AVAILABLE = True
+except ImportError:
+    PLAYWRIGHT_AVAILABLE = False
+
+ARTICLE_MAX_CHARS = 4000
 
 logger = logging.getLogger(__name__)
 
@@ -49,15 +61,23 @@ class GoogleNewsScraper(BaseScraper):
     SOURCE_TYPE = SourceType.GOOGLE_NEWS
     BASE_URL = "https://news.google.com/rss/search"
 
-    def __init__(self, config: GoogleNewsConfig, http_client: httpx.AsyncClient):
+    def __init__(
+        self,
+        config: GoogleNewsConfig,
+        http_client: httpx.AsyncClient,
+        proxy: Optional[str] = None,
+    ):
         """Initialize the scraper.
 
         Args:
             config: Google News source configuration.
             http_client: Shared async HTTP client.
+            proxy: Optional HTTP proxy URL for Playwright URL resolution.
         """
         super().__init__({"google_news": config}, http_client)
         self.gn_config = config
+        self.proxy = (proxy or "").strip() or None
+        self._extractor = TrafilaturaExtractor(TrafilaturaExtractorConfig())
 
     async def fetch(self, since: datetime) -> FetchResult:
         result = FetchResult()
@@ -107,7 +127,94 @@ class GoogleNewsScraper(BaseScraper):
             item = self._entry_to_item(entry)
             if item is not None and item.published_at >= self._ensure_utc(since):
                 items.append(item)
+
+        await self._enrich_google_news_articles(items)
         return items
+
+    async def _enrich_google_news_articles(self, items: List[ContentItem]) -> None:
+        """解码 Google News 跳转链接并提取真实文章正文。"""
+        targets = [
+            item
+            for item in items
+            if str(item.url).startswith("https://news.google.com/rss/articles/")
+        ]
+        if not targets or not PLAYWRIGHT_AVAILABLE:
+            return
+
+        proxy = self.proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+        launch_kwargs: dict[str, Any] = {"headless": True}
+        if proxy:
+            launch_kwargs["proxy"] = {"server": proxy}
+
+        sem = asyncio.Semaphore(4)
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(**launch_kwargs)
+                context = await browser.new_context(viewport={"width": 1280, "height": 800})
+                try:
+                    await asyncio.gather(
+                        *(self._resolve_and_extract(item, context, sem) for item in targets),
+                        return_exceptions=True,
+                    )
+                finally:
+                    await context.close()
+                    await browser.close()
+        except Exception as exc:
+            logger.warning("Google News Playwright enrichment failed: %s", exc)
+
+    async def _resolve_and_extract(
+        self,
+        item: ContentItem,
+        context: Any,
+        sem: asyncio.Semaphore,
+    ) -> None:
+        """打开单条 Google News 链接等待跳转至原文并提取正文。"""
+        gn_url = str(item.url)
+        async with sem:
+            page = await context.new_page()
+            final_url = gn_url
+            page_html = ""
+            try:
+                await page.goto(gn_url, wait_until="domcontentloaded", timeout=15000)
+                for _ in range(12):
+                    if not page.url.startswith("https://news.google.com"):
+                        break
+                    await page.wait_for_timeout(400)
+                final_url = page.url
+                if not final_url.startswith("https://news.google.com"):
+                    # 等待短暂渲染后再抓 HTML 作为兜底
+                    await page.wait_for_timeout(800)
+                    page_html = await page.content()
+            except Exception as exc:
+                logger.debug("Google News redirect failed for %s: %s", gn_url, exc)
+            finally:
+                await page.close()
+
+        if final_url.startswith("https://news.google.com"):
+            return
+
+        item.metadata["google_news_url"] = gn_url
+        item.url = final_url  # type: ignore[assignment]
+
+        text: Optional[str] = None
+        try:
+            text = await self._extractor.extract(final_url, self.client)
+        except Exception:
+            text = None
+
+        if not text and page_html:
+            try:
+                import trafilatura
+
+                text = await asyncio.to_thread(_extract_text, trafilatura, page_html, False, False)
+            except Exception:
+                text = None
+
+        if text:
+            text = text.strip()
+            if len(text) > ARTICLE_MAX_CHARS:
+                text = text[: ARTICLE_MAX_CHARS - 3] + "..."
+            item.content = text
 
     def _time_operator(self, since: datetime) -> str:
         """Build the Google News time operator from ``since``.

@@ -1,6 +1,7 @@
 """Telegram public channel scraper implementation."""
 
 import asyncio
+import calendar
 import logging
 import math
 import re
@@ -9,6 +10,7 @@ from email.utils import parsedate_to_datetime
 from typing import List, Optional
 from urllib.parse import urlsplit
 
+import feedparser
 import httpx
 from bs4 import BeautifulSoup
 
@@ -22,6 +24,9 @@ TELEGRAM_WEB_BASES = (
     "https://telegram.dog/s",
     "https://t.me/s",
 )
+# Public RSS bridge used when t.me is unreachable (blocked networks). It serves
+# the same public channel preview, so no credentials are involved.
+TELEGRAM_MIRROR_RSS = "https://tg.i-c-a.su/rss/{channel}"
 TELEGRAM_LINK_BASE = "https://telegram.me"
 USER_AGENT = "Mozilla/5.0 (compatible; Horizon/1.0; +https://github.com/thysrael/horizon)"
 
@@ -81,11 +86,122 @@ class TelegramScraper(BaseScraper):
                     exc,
                 )
 
+        if self.telegram_config.mirror_fallback:
+            try:
+                items = await self._fetch_channel_mirror(cfg, since)
+            except Exception as exc:
+                failures.append(exc)
+                logger.warning(
+                    "Telegram mirror RSS failed for %s: [%s] %r",
+                    cfg.channel,
+                    type(exc).__name__,
+                    exc,
+                )
+            else:
+                logger.info(
+                    "Telegram mirror RSS used for %s: %d items",
+                    cfg.channel,
+                    len(items),
+                )
+                return items
+
         last_failure = failures[-1]
         raise RuntimeError(
             f"All Telegram endpoints failed for {cfg.channel}: "
             f"{type(last_failure).__name__}: {last_failure}"
         ) from last_failure
+
+    async def _fetch_channel_mirror(
+        self, cfg: TelegramChannelConfig, since: datetime
+    ) -> List[ContentItem]:
+        """Fetch a public channel through a third-party RSS bridge."""
+        url = TELEGRAM_MIRROR_RSS.format(channel=cfg.channel)
+        response = await self.client.get(
+            url,
+            headers={"User-Agent": USER_AGENT},
+            follow_redirects=True,
+            timeout=60.0,
+        )
+        response.raise_for_status()
+        feed = feedparser.parse(response.text)
+        if feed.bozo and not feed.entries:
+            raise ValueError("Invalid Telegram mirror RSS feed")
+
+        items = []
+        for entry in list(feed.entries)[-cfg.fetch_limit:]:
+            item = self._mirror_entry_to_item(entry, cfg, since)
+            if item is not None:
+                items.append(item)
+        return items
+
+    def _mirror_entry_to_item(
+        self, entry: dict, cfg: TelegramChannelConfig, since: datetime
+    ) -> Optional[ContentItem]:
+        link = str(entry.get("link") or entry.get("id") or "").strip()
+        if not link:
+            return None
+
+        msg_id = link.rstrip("/").rsplit("/", 1)[-1]
+        if not msg_id:
+            return None
+
+        published_at = self._parse_entry_date(entry)
+        if published_at is None or published_at < since:
+            return None
+
+        text = self._mirror_text(entry)
+        if not text:
+            return None
+
+        title = (entry.get("title") or "").strip() or self._make_title(text)
+        return ContentItem(
+            id=self._generate_id("telegram", cfg.channel, msg_id),
+            source_type=SourceType.TELEGRAM,
+            title=title,
+            url=link,
+            content=text,
+            author=cfg.channel,
+            published_at=published_at,
+            profile=cfg.profile,
+            metadata={
+                "msg_url": f"{TELEGRAM_LINK_BASE}/{cfg.channel}/{msg_id}",
+                "channel": cfg.channel,
+                "category": cfg.category,
+                "fallback": "rss-mirror",
+            },
+        )
+
+    @staticmethod
+    def _parse_entry_date(entry: dict) -> Optional[datetime]:
+        parsed = entry.get("published_parsed") or entry.get("updated_parsed")
+        if parsed:
+            try:
+                return datetime.fromtimestamp(calendar.timegm(parsed), tz=timezone.utc)
+            except (TypeError, ValueError, OverflowError):
+                return None
+
+        raw = entry.get("published") or entry.get("updated")
+        if not raw:
+            return None
+        try:
+            moment = parsedate_to_datetime(raw)
+        except (TypeError, ValueError):
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment
+
+    @staticmethod
+    def _mirror_text(entry: dict) -> str:
+        raw = entry.get("summary") or entry.get("description") or ""
+        if not raw:
+            return ""
+        soup = BeautifulSoup(raw, "html.parser")
+        for br in soup.find_all("br"):
+            br.replace_with("\n")
+        for img in soup.find_all("img"):
+            img.decompose()
+        return re.sub(r"\n{3,}", "\n\n", soup.get_text(separator="")).strip()
 
     def _parse_channel_html(
         self, html: str, cfg: TelegramChannelConfig, since: datetime

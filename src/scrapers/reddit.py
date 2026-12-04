@@ -4,17 +4,29 @@ import asyncio
 import calendar
 import logging
 import math
+import os
 import re
+import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, List, Optional, cast
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import feedparser
 import httpx
 from bs4 import BeautifulSoup
 
+try:
+    from playwright.async_api import async_playwright
+    from playwright_stealth import Stealth
+
+    PLAYWRIGHT_AVAILABLE = True
+except ImportError:
+    PLAYWRIGHT_AVAILABLE = False
+    Stealth = None  # type: ignore[misc,assignment]
+
 from .base import BaseScraper, FetchResult
+from ..extractors.trafilatura import TrafilaturaExtractor
 from ..models import (
     ContentItem,
     ProfileRoute,
@@ -22,12 +34,16 @@ from ..models import (
     RedditSubredditConfig,
     RedditUserConfig,
     SourceType,
+    TrafilaturaExtractorConfig,
 )
 
 logger = logging.getLogger(__name__)
 
 REDDIT_BASE = "https://www.reddit.com"
 OLD_REDDIT_BASE = "https://old.reddit.com"
+OAUTH_REDDIT_BASE = "https://oauth.reddit.com"
+REDDIT_TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
+DEFAULT_OAUTH_USER_AGENT = "python:horizon:v0.1.0 (by /u/horizon)"
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -70,29 +86,211 @@ class RedditBlockedError(Exception):
 class RedditScraper(BaseScraper):
     """Scraper for Reddit posts and comments."""
 
-    def __init__(self, config: RedditConfig, http_client: httpx.AsyncClient):
+    def __init__(
+        self,
+        config: RedditConfig,
+        http_client: httpx.AsyncClient,
+        proxy: Optional[str] = None,
+    ):
         super().__init__(config.model_dump(), http_client)
         self.reddit_config = config
+        self.proxy = (proxy or "").strip() or None
         self._comment_semaphore = asyncio.Semaphore(MAX_COMMENT_CONCURRENCY)
+        self._oauth_token: Optional[str] = None
+        self._oauth_expires_at: float = 0.0
+        self._oauth_lock = asyncio.Lock()
+        self._pw_cm: Any = None
+        self._pw_browser: Any = None
+        self._pw_context: Any = None
+        self._pw_lock = asyncio.Lock()
+        self._extractor = TrafilaturaExtractor(TrafilaturaExtractorConfig())
+        self._extract_semaphore = asyncio.Semaphore(5)
+
+    @staticmethod
+    def _session_cookie() -> Optional[str]:
+        """读取环境变量中的 Reddit 登录态 Cookie（REDDIT_SESSION）。"""
+        val = os.environ.get("REDDIT_SESSION", "").strip()
+        return val or None
+
+    async def _ensure_playwright_context(self) -> Any:
+        """懒加载并复用带 reddit_session 的 Playwright BrowserContext。"""
+        session_cookie = self._session_cookie()
+        if not session_cookie or not PLAYWRIGHT_AVAILABLE:
+            return None
+        async with self._pw_lock:
+            if self._pw_context is not None:
+                return self._pw_context
+            self._pw_cm = Stealth().use_async(async_playwright())  # type: ignore[misc]
+            pw = await self._pw_cm.__aenter__()
+            launch_kwargs: dict[str, Any] = {"headless": True}
+            proxy = self.proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+            if proxy:
+                launch_kwargs["proxy"] = {"server": proxy}
+            self._pw_browser = await pw.chromium.launch(**launch_kwargs)
+            self._pw_context = await self._pw_browser.new_context(
+                viewport={"width": 1280, "height": 800},
+                locale="en-US",
+            )
+            await self._pw_context.add_cookies(
+                [
+                    {
+                        "name": "reddit_session",
+                        "value": session_cookie,
+                        "domain": ".reddit.com",
+                        "path": "/",
+                        "secure": True,
+                        "httpOnly": True,
+                    }
+                ]
+            )
+            return self._pw_context
+
+    async def _close_playwright(self) -> None:
+        """关闭本次抓取复用的 Playwright 资源。"""
+        if self._pw_context is not None:
+            await self._pw_context.close()
+            self._pw_context = None
+        if self._pw_browser is not None:
+            await self._pw_browser.close()
+            self._pw_browser = None
+        if self._pw_cm is not None:
+            await self._pw_cm.__aexit__(None, None, None)
+            self._pw_cm = None
+
+    async def _playwright_get_html(self, url: str, params: Optional[dict[str, Any]] = None) -> str:
+        """使用登录态 Playwright 访问 old.reddit.com 并返回页面 HTML。"""
+        ctx = await self._ensure_playwright_context()
+        if ctx is None:
+            raise RuntimeError("Playwright Reddit session is not available")
+        full_url = f"{url}?{urlencode(params)}" if params else url
+        page = await ctx.new_page()
+        try:
+            response = await page.goto(full_url, wait_until="domcontentloaded", timeout=20000)
+            if response is not None and response.status >= 400:
+                raise RuntimeError(f"HTTP {response.status} for {full_url}")
+            return await page.content()
+        finally:
+            await page.close()
+
+    @staticmethod
+    def _oauth_credentials() -> Optional[tuple[str, str, str]]:
+        """读取 Reddit OAuth2 应用凭证（REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET）。"""
+        client_id = os.environ.get("REDDIT_CLIENT_ID", "").strip()
+        client_secret = os.environ.get("REDDIT_CLIENT_SECRET", "").strip()
+        if not client_id or not client_secret:
+            return None
+        user_agent = (
+            os.environ.get("REDDIT_USER_AGENT", "").strip()
+            or DEFAULT_OAUTH_USER_AGENT
+        )
+        return client_id, client_secret, user_agent
+
+    async def _ensure_oauth_token(self, force_refresh: bool = False) -> str:
+        """获取并缓存 Reddit OAuth2 app-only access token。"""
+        creds = self._oauth_credentials()
+        if not creds:
+            raise ValueError("Missing REDDIT_CLIENT_ID or REDDIT_CLIENT_SECRET")
+        client_id, client_secret, user_agent = creds
+
+        async with self._oauth_lock:
+            now = time.monotonic()
+            if not force_refresh and self._oauth_token and now < self._oauth_expires_at:
+                return self._oauth_token
+
+            response = await self.client.post(
+                REDDIT_TOKEN_URL,
+                auth=(client_id, client_secret),
+                data={"grant_type": "client_credentials"},
+                headers={"User-Agent": user_agent},
+                follow_redirects=True,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            token = payload.get("access_token")
+            if not token:
+                raise ValueError("Reddit OAuth token response missing access_token")
+            expires_in = int(payload.get("expires_in") or 3600)
+            self._oauth_token = str(token)
+            # 提前 60 秒视为过期，避免边界请求 401
+            self._oauth_expires_at = time.monotonic() + max(30, expires_in - 60)
+            return self._oauth_token
+
+    async def _oauth_get(self, path: str, params: dict) -> Optional[Any]:
+        """使用 OAuth2 Bearer Token 请求 oauth.reddit.com。"""
+        creds = self._oauth_credentials()
+        if not creds:
+            raise ValueError("Missing REDDIT_CLIENT_ID or REDDIT_CLIENT_SECRET")
+        _, _, user_agent = creds
+        url = f"{OAUTH_REDDIT_BASE}{path}"
+
+        token = await self._ensure_oauth_token()
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "User-Agent": user_agent,
+            "Accept": "application/json",
+        }
+        response = await self.client.get(
+            url, params=params, headers=headers, follow_redirects=True
+        )
+        if response.status_code == 401:
+            token = await self._ensure_oauth_token(force_refresh=True)
+            headers["Authorization"] = f"Bearer {token}"
+            response = await self.client.get(
+                url, params=params, headers=headers, follow_redirects=True
+            )
+        if response.status_code == 429:
+            retry_after = _retry_after_seconds(response.headers.get("Retry-After"))
+            logger.warning("Reddit OAuth rate limited, retrying after %ds", retry_after)
+            await asyncio.sleep(retry_after)
+            response = await self.client.get(
+                url, params=params, headers=headers, follow_redirects=True
+            )
+        if response.status_code == 403 and "/comments/" in url:
+            logger.info("Reddit OAuth blocked comments request for %s; continuing without comments", url)
+            return None
+        response.raise_for_status()
+        return response.json()
 
     async def fetch(self, since: datetime) -> FetchResult:
         result = FetchResult()
         if not self.config.get("enabled", True):
             return result
 
-        for sub_cfg in self.reddit_config.subreddits:
-            if sub_cfg.enabled:
-                await result.collect(f"r/{sub_cfg.subreddit}", self._fetch_subreddit(sub_cfg, since))
+        try:
+            for sub_cfg in self.reddit_config.subreddits:
+                if sub_cfg.enabled:
+                    await result.collect(f"r/{sub_cfg.subreddit}", self._fetch_subreddit(sub_cfg, since))
 
-        for user_cfg in self.reddit_config.users:
-            if user_cfg.enabled:
-                await result.collect(f"u/{user_cfg.username}", self._fetch_user(user_cfg, since))
+            for user_cfg in self.reddit_config.users:
+                if user_cfg.enabled:
+                    await result.collect(f"u/{user_cfg.username}", self._fetch_user(user_cfg, since))
+        finally:
+            await self._close_playwright()
 
         return result
 
     async def _fetch_subreddit(
         self, cfg: RedditSubredditConfig, since: datetime
     ) -> List[ContentItem]:
+        params: dict[str, Any] = {"limit": min(cfg.fetch_limit, 100), "raw_json": 1}
+        if cfg.sort in ("top", "controversial"):
+            params["t"] = cfg.time_filter
+
+        if self._oauth_credentials():
+            data = await self._oauth_get(f"/r/{cfg.subreddit}/{cfg.sort}", params)
+            if not data:
+                return []
+            posts = self._extract_t3_posts(data)
+            return await self._process_posts(
+                posts,
+                since,
+                "subreddit",
+                cfg.subreddit,
+                cfg.min_score,
+                cfg.category,
+                cfg.profile,
+            )
+
         html_items = await self._fetch_subreddit_html(cfg, since)
         if html_items:
             return html_items
@@ -101,10 +299,6 @@ class RedditScraper(BaseScraper):
             "Reddit old HTML returned no posts for r/%s; falling back to JSON",
             cfg.subreddit,
         )
-        params: dict[str, Any] = {"limit": min(cfg.fetch_limit, 100), "raw_json": 1}
-        if cfg.sort in ("top", "controversial"):
-            params["t"] = cfg.time_filter
-
         url = f"{REDDIT_BASE}/r/{cfg.subreddit}/{cfg.sort}.json"
         try:
             data = await self._reddit_get(url, params)
@@ -117,11 +311,7 @@ class RedditScraper(BaseScraper):
         if not data:
             return []
 
-        posts = [
-            child["data"]
-            for child in data.get("data", {}).get("children", [])
-            if child.get("kind") == "t3"
-        ]
+        posts = self._extract_t3_posts(data)
         return await self._process_posts(
             posts,
             since,
@@ -131,6 +321,15 @@ class RedditScraper(BaseScraper):
             cfg.category,
             cfg.profile,
         )
+
+    @staticmethod
+    def _extract_t3_posts(data: dict) -> List[dict]:
+        """从 Reddit listing JSON 响应中提取帖子字典列表。"""
+        return [
+            child["data"]
+            for child in data.get("data", {}).get("children", [])
+            if child.get("kind") == "t3"
+        ]
 
     async def _fetch_subreddit_rss(
         self, cfg: RedditSubredditConfig, since: datetime
@@ -225,24 +424,35 @@ class RedditScraper(BaseScraper):
         if cfg.sort in ("top", "controversial"):
             params["t"] = cfg.time_filter
 
-        try:
-            response = await self.client.get(
-                url,
-                params=params,
-                headers={
-                    **REDDIT_HEADERS,
-                    "Accept": "text/html,application/xhtml+xml,*/*",
-                },
-                follow_redirects=True,
-            )
-            response.raise_for_status()
-        except httpx.HTTPError as e:
-            logger.warning(
-                "Reddit old HTML request failed for r/%s: %s", cfg.subreddit, e
-            )
-            return []
+        html_text = ""
+        if self._session_cookie() and PLAYWRIGHT_AVAILABLE:
+            try:
+                html_text = await self._playwright_get_html(url, params)
+            except Exception as e:
+                logger.warning(
+                    "Reddit Playwright HTML request failed for r/%s: %s", cfg.subreddit, e
+                )
+                return []
+        else:
+            try:
+                response = await self.client.get(
+                    url,
+                    params=params,
+                    headers={
+                        **REDDIT_HEADERS,
+                        "Accept": "text/html,application/xhtml+xml,*/*",
+                    },
+                    follow_redirects=True,
+                )
+                response.raise_for_status()
+                html_text = response.text
+            except httpx.HTTPError as e:
+                logger.warning(
+                    "Reddit old HTML request failed for r/%s: %s", cfg.subreddit, e
+                )
+                return []
 
-        posts = self._parse_old_reddit_posts(response.text, cfg)
+        posts = self._parse_old_reddit_posts(html_text, cfg)
         return await self._process_posts(
             posts,
             since,
@@ -348,16 +558,38 @@ class RedditScraper(BaseScraper):
             "sort": cfg.sort,
             "raw_json": 1,
         }
-        url = f"{REDDIT_BASE}/user/{cfg.username}/submitted.json"
-        data = await self._reddit_get(url, params)
+        if self._oauth_credentials():
+            data = await self._oauth_get(f"/user/{cfg.username}/submitted", params)
+        elif self._session_cookie() and PLAYWRIGHT_AVAILABLE:
+            url = f"{OLD_REDDIT_BASE}/user/{cfg.username}/submitted/"
+            html_text = await self._playwright_get_html(
+                url, {"limit": min(cfg.fetch_limit, 100), "sort": cfg.sort}
+            )
+            posts = self._parse_old_reddit_posts(
+                html_text,
+                RedditSubredditConfig(
+                    subreddit="all",
+                    fetch_limit=cfg.fetch_limit,
+                    category=cfg.category,
+                    profile=cfg.profile,
+                ),
+            )
+            return await self._process_posts(
+                posts,
+                since,
+                "user",
+                cfg.username,
+                min_score=0,
+                category=cfg.category,
+                profile=cfg.profile,
+            )
+        else:
+            url = f"{REDDIT_BASE}/user/{cfg.username}/submitted.json"
+            data = await self._reddit_get(url, params)
         if not data:
             return []
 
-        posts = [
-            child["data"]
-            for child in data.get("data", {}).get("children", [])
-            if child.get("kind") == "t3"
-        ]
+        posts = self._extract_t3_posts(data)
         return await self._process_posts(
             posts,
             since,
@@ -401,18 +633,54 @@ class RedditScraper(BaseScraper):
         if not valid_posts:
             return []
 
-        all_comments = await asyncio.gather(*comment_tasks, return_exceptions=True)
+        article_tasks = [self._fetch_article_text(post) for post in valid_posts]
+        all_comments, all_articles = await asyncio.gather(
+            asyncio.gather(*comment_tasks, return_exceptions=True),
+            asyncio.gather(*article_tasks, return_exceptions=True),
+        )
 
         items = []
-        for post, comments in zip(valid_posts, all_comments):
+        for post, comments, article_text in zip(valid_posts, all_comments, all_articles):
             if isinstance(comments, Exception):
                 comments = []
+            if isinstance(article_text, Exception):
+                article_text = None
             item = self._parse_post(
-                post, cast(List[dict], comments), subtype, category, profile
+                post,
+                cast(List[dict], comments),
+                subtype,
+                category,
+                profile,
+                article_text=cast(Optional[str], article_text),
             )
             if item:
                 items.append(item)
         return items
+
+    async def _fetch_article_text(self, post: dict) -> Optional[str]:
+        """提取 Reddit 外链帖子的原文正文（跳过自帖和站内/图片媒体链接）。"""
+        if post.get("is_self") or post.get("selftext"):
+            return None
+        url = str(post.get("url") or "").strip()
+        if not url.startswith(("http://", "https://")):
+            return None
+        host = (urlsplit(url).hostname or "").lower()
+        if any(
+            host == d or host.endswith(f".{d}")
+            for d in ("reddit.com", "redd.it", "i.redd.it", "v.redd.it", "i.imgur.com")
+        ):
+            return None
+        try:
+            async with self._extract_semaphore:
+                text = await self._extractor.extract(url, self.client)
+        except Exception:
+            return None
+        if not text:
+            return None
+        text = text.strip()
+        if len(text) > 4000:
+            text = text[:3997] + "..."
+        return text
 
     @staticmethod
     async def _empty_comments() -> List[dict]:
@@ -443,15 +711,23 @@ class RedditScraper(BaseScraper):
 
     async def _fetch_comments(self, subreddit: str, post_id: str) -> List[dict]:
         fetch_limit = self.reddit_config.fetch_comments
-        html_comments = await self._fetch_comments_html(subreddit, post_id, fetch_limit)
-        if html_comments:
-            return html_comments
-
-        url = f"{REDDIT_BASE}/r/{subreddit}/comments/{post_id}.json"
         params = {"limit": fetch_limit, "depth": 1, "sort": "top", "raw_json": 1}
 
-        async with self._comment_semaphore:
-            data = await self._reddit_get(url, params)
+        if self._oauth_credentials():
+            async with self._comment_semaphore:
+                data = await self._oauth_get(
+                    f"/r/{subreddit}/comments/{post_id}", params
+                )
+        else:
+            html_comments = await self._fetch_comments_html(
+                subreddit, post_id, fetch_limit
+            )
+            if html_comments:
+                return html_comments
+
+            url = f"{REDDIT_BASE}/r/{subreddit}/comments/{post_id}.json"
+            async with self._comment_semaphore:
+                data = await self._reddit_get(url, params)
         if not data or not isinstance(data, list) or len(data) < 2:
             return []
 
@@ -472,22 +748,31 @@ class RedditScraper(BaseScraper):
         url = f"{OLD_REDDIT_BASE}/r/{subreddit}/comments/{post_id}/"
         params = {"limit": fetch_limit, "sort": "top"}
 
-        try:
-            response = await self.client.get(
-                url,
-                params=params,
-                headers={
-                    **REDDIT_HEADERS,
-                    "Accept": "text/html,application/xhtml+xml,*/*",
-                },
-                follow_redirects=True,
-            )
-            response.raise_for_status()
-        except httpx.HTTPError as e:
-            logger.info("Reddit old HTML comments failed for %s: %s", post_id, e)
-            return []
+        html_text = ""
+        if self._session_cookie() and PLAYWRIGHT_AVAILABLE:
+            try:
+                html_text = await self._playwright_get_html(url, params)
+            except Exception as e:
+                logger.info("Reddit Playwright comments failed for %s: %s", post_id, e)
+                return []
+        else:
+            try:
+                response = await self.client.get(
+                    url,
+                    params=params,
+                    headers={
+                        **REDDIT_HEADERS,
+                        "Accept": "text/html,application/xhtml+xml,*/*",
+                    },
+                    follow_redirects=True,
+                )
+                response.raise_for_status()
+                html_text = response.text
+            except httpx.HTTPError as e:
+                logger.info("Reddit old HTML comments failed for %s: %s", post_id, e)
+                return []
 
-        soup = BeautifulSoup(response.text, "html.parser")
+        soup = BeautifulSoup(html_text, "html.parser")
         comments = []
         for comment_el in soup.select("div.comment[data-fullname]"):
             classes = comment_el.get("class") or []
@@ -517,6 +802,7 @@ class RedditScraper(BaseScraper):
         subtype: str,
         category: Optional[str] = None,
         profile: ProfileRoute = None,
+        article_text: Optional[str] = None,
     ) -> Optional[ContentItem]:
         post_id = post["id"]
         title = post.get("title", "")
@@ -537,6 +823,8 @@ class RedditScraper(BaseScraper):
             if len(text) > 1500:
                 text = text[:1497] + "..."
             parts.append(text)
+        elif article_text:
+            parts.append(article_text)
 
         if comments:
             parts.append(self._format_comments(comments))

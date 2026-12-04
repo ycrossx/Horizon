@@ -231,6 +231,7 @@ class HorizonOrchestrator:
             else None
         )
         self.last_fetch_report: Optional[FetchReport] = None
+        self.http_proxy = config.network.proxy if config.network else None
 
     @cached_property
     def ai_client(self) -> AIClient:
@@ -453,7 +454,7 @@ class HorizonOrchestrator:
             List[ContentItem]: All fetched items
         """
         self.last_fetch_report = None
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=30.0, proxy=self.http_proxy) as client:
             tasks = []
 
             # GitHub sources
@@ -478,7 +479,9 @@ class HorizonOrchestrator:
 
             # Reddit
             if self.config.sources.reddit.enabled:
-                reddit_scraper = RedditScraper(self.config.sources.reddit, client)
+                reddit_scraper = RedditScraper(
+                    self.config.sources.reddit, client, proxy=self.http_proxy
+                )
                 tasks.append(self._fetch_with_progress("Reddit", reddit_scraper, since))
 
             # Telegram
@@ -490,7 +493,9 @@ class HorizonOrchestrator:
             if self.config.sources.twitter and self.config.sources.twitter.enabled:
                 tw_cfg = self.config.sources.twitter
                 if tw_cfg.mode == "playwright":
-                    twitter_scraper = TwitterPlaywrightScraper(tw_cfg)
+                    twitter_scraper = TwitterPlaywrightScraper(
+                        tw_cfg, proxy=self.http_proxy
+                    )
                 else:
                     twitter_scraper = TwitterScraper(tw_cfg, client)
                 tasks.append(self._fetch_with_progress("Twitter", twitter_scraper, since))
@@ -516,7 +521,9 @@ class HorizonOrchestrator:
 
             # Google News RSS (key-less news search)
             if self.config.sources.google_news and self.config.sources.google_news.enabled:
-                gn_scraper = GoogleNewsScraper(self.config.sources.google_news, client)
+                gn_scraper = GoogleNewsScraper(
+                    self.config.sources.google_news, client, proxy=self.http_proxy
+                )
                 tasks.append(self._fetch_with_progress("Google News", gn_scraper, since))
 
             # Fetch all concurrently
@@ -1066,7 +1073,7 @@ class HorizonOrchestrator:
             f"{len(twitter_items)} Twitter items..."
         )
 
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=30.0, proxy=self.http_proxy) as client:
             if tw_cfg.mode == "playwright":
                 self.console.print(
                     "   [yellow]Reply expansion not yet supported in Playwright mode.[/yellow]"

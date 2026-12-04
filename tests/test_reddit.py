@@ -460,3 +460,72 @@ def test_rss_only_fetches_comments_for_recent_identifiable_posts(entry_id, link,
             assert len(items) == (0 if date == "2029-01-01" else 1)
 
     asyncio.run(run())
+
+
+def test_reddit_oauth_fetches_subreddit_and_comments(monkeypatch):
+    monkeypatch.setenv("REDDIT_CLIENT_ID", "test-client-id")
+    monkeypatch.setenv("REDDIT_CLIENT_SECRET", "test-client-secret")
+    monkeypatch.setenv("REDDIT_USER_AGENT", "python:horizon-test:v0.1 (by /u/tester)")
+
+    seen_requests: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((request.method, str(request.url), request.headers.get("authorization", "")))
+        if str(request.url) == "https://www.reddit.com/api/v1/access_token":
+            return httpx.Response(200, json={"access_token": "tok-123", "expires_in": 3600})
+        if request.url.host == "oauth.reddit.com" and request.url.path == "/r/LocalLLaMA/hot":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "children": [
+                            {
+                                "kind": "t3",
+                                "data": {
+                                    "id": "oauth1",
+                                    "title": "OAuth Post",
+                                    "is_self": True,
+                                    "subreddit": "LocalLLaMA",
+                                    "permalink": "/r/LocalLLaMA/comments/oauth1/test/",
+                                    "author": "alice",
+                                    "created_utc": datetime(2030, 1, 2, tzinfo=timezone.utc).timestamp(),
+                                    "score": 42,
+                                    "upvote_ratio": 0.99,
+                                    "num_comments": 1,
+                                    "selftext": "hello oauth",
+                                    "url": "https://www.reddit.com/r/LocalLLaMA/comments/oauth1/test/",
+                                },
+                            }
+                        ]
+                    }
+                },
+            )
+        if request.url.host == "oauth.reddit.com" and request.url.path == "/r/LocalLLaMA/comments/oauth1":
+            return httpx.Response(
+                200,
+                json=[
+                    {},
+                    {
+                        "data": {
+                            "children": [
+                                {"kind": "t1", "data": {"author": "bob", "body": "nice!", "score": 5}}
+                            ]
+                        }
+                    },
+                ],
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            scraper = RedditScraper(_make_config(fetch_comments=2), client)
+            return await scraper.fetch(datetime(2030, 1, 1, tzinfo=timezone.utc))
+
+    result = asyncio.run(run())
+    assert result.status == "success"
+    assert len(result.items) == 1
+    assert result.items[0].title == "OAuth Post"
+    assert "[bob (5 pts)]: nice!" in result.items[0].content
+    assert seen_requests[0][0] == "POST"
+    assert seen_requests[1][2] == "Bearer tok-123"
+

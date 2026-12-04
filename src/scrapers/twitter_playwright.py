@@ -84,9 +84,15 @@ def _load_valid_cookie_sets(
 class TwitterPlaywrightScraper(BaseScraper):
     """Fetch tweets via Playwright + Cookie using GraphQL interception (free alternative to Apify)."""
 
-    def __init__(self, config: TwitterConfig, http_client=None):
+    def __init__(
+        self,
+        config: TwitterConfig,
+        http_client=None,
+        proxy: Optional[str] = None,
+    ):
         super().__init__(config.model_dump(), http_client)
         self.twitter_config = config
+        self.proxy = (proxy or "").strip() or None
 
     async def fetch(self, since: datetime) -> FetchResult:
         result = FetchResult()
@@ -142,7 +148,7 @@ class TwitterPlaywrightScraper(BaseScraper):
 
         async with Stealth().use_async(async_playwright()) as p:  # type: ignore[union-attr]
             launch_kwargs: dict = {"headless": True}
-            proxy = _get_proxy()
+            proxy = self.proxy or _get_proxy()
             if proxy:
                 launch_kwargs["proxy"] = {"server": proxy}
             browser = await p.chromium.launch(**launch_kwargs)
@@ -348,11 +354,16 @@ class TwitterPlaywrightScraper(BaseScraper):
             if body_text and any(k in body_text.lower() for k in ("log in", "sign up", "create account")):
                 logger.warning("  -> @%s page shows login gate — cookie may be invalid", username)
 
-            while (asyncio.get_event_loop().time() - start_time) < 60:
-                if graphql_tweets:
+            while (asyncio.get_event_loop().time() - start_time) < 40:
+                candidates = list(graphql_tweets)
+                elapsed = asyncio.get_event_loop().time() - start_time
+                if not candidates and elapsed >= 6:
+                    candidates = await self._extract_dom_tweets(page)
+
+                if candidates:
                     result = []
                     seen = set()
-                    for t in graphql_tweets:
+                    for t in candidates:
                         uid = t.get("tweet_id") or hashlib.md5(t["text"].encode()).hexdigest()
                         if uid in seen:
                             continue
@@ -368,8 +379,10 @@ class TwitterPlaywrightScraper(BaseScraper):
                     if result:
                         logger.info("  -> @%s: %d tweets within time window", username, len(result))
                         return result[: self.twitter_config.fetch_limit]
-                    logger.info("  -> @%s: intercepted %d tweets but all outside time window", username, len(graphql_tweets))
-                    return []
+                    # 第一屏可能只有置顶旧推文，继续向下滚动加载更多后再判定
+                    if len(candidates) >= 6 or elapsed >= 18:
+                        logger.info("  -> @%s: intercepted %d tweets but all outside time window", username, len(candidates))
+                        return []
 
                 # Check for error pages
                 body_text = await page.evaluate("document.body ? document.body.innerText : ''")
@@ -388,8 +401,15 @@ class TwitterPlaywrightScraper(BaseScraper):
                 at_bottom = await page.evaluate(
                     "window.innerHeight + window.scrollY >= document.body.scrollHeight"
                 )
-                if at_bottom and (asyncio.get_event_loop().time() - start_time) > 20:
+                if at_bottom and elapsed > 20:
                     break
+
+            final_dom = await self._extract_dom_tweets(page)
+            if final_dom:
+                return [
+                    t for t in final_dom
+                    if self._is_within_window(t.get("datetime", ""), since)
+                ][: self.twitter_config.fetch_limit]
 
             if not graphql_tweets:
                 logger.warning("  -> @%s: no GraphQL data intercepted (cookie or page issue)", username)
@@ -401,6 +421,92 @@ class TwitterPlaywrightScraper(BaseScraper):
             return None
         finally:
             await page.close()
+
+    @staticmethod
+    def _is_within_window(dt_str: str, since: datetime) -> bool:
+        """检查推文时间是否在指定时间窗口内。"""
+        try:
+            return datetime.fromisoformat(dt_str) >= since
+        except Exception:
+            return False
+
+    @staticmethod
+    async def _extract_dom_tweets(page) -> list[dict]:
+        """当 GraphQL 拦截为空时，从页面 DOM 提取已渲染的推文（兼容 X 新版 DOM + Snowflake ID 时间）。"""
+        try:
+            rows = await page.evaluate(
+                """() => {
+                    const articles = Array.from(document.querySelectorAll('article'));
+                    const out = [];
+                    for (const a of articles) {
+                        const statusLinks = Array.from(a.querySelectorAll('a[href*="/status/"]'));
+                        let tweetId = '';
+                        for (const l of statusLinks) {
+                            const href = l.getAttribute('href') || '';
+                            if (href.includes('/analytics')) continue;
+                            const idx = href.indexOf('/status/');
+                            if (idx === -1) continue;
+                            const cand = href.slice(idx + 8).split('/')[0].split('?')[0];
+                            if (/^\\d{10,}$/.test(cand)) {
+                                tweetId = cand;
+                                break;
+                            }
+                        }
+                        if (!tweetId) continue;
+
+                        const textEl = a.querySelector('[data-testid="tweetText"]');
+                        let text = textEl ? textEl.innerText.trim() : '';
+                        if (!text) {
+                            const rawLines = (a.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+                            // 跳过头部作者/handle/时间行，以及尾部纯数字互动统计行
+                            const bodyLines = [];
+                            let started = false;
+                            for (const line of rawLines) {
+                                if (!started) {
+                                    if (line.startsWith('@')) {
+                                        started = true;
+                                    }
+                                    continue;
+                                }
+                                bodyLines.push(line);
+                            }
+                            // 去掉首行相对时间（如 1小时 / 2h / 12月3日）和尾部最多 4 个数字统计行
+                            if (bodyLines.length > 0 && /^(\\d+\\s*(秒|分钟|小时|天|s|m|h|d)|\\d+月\\d+日|\\w{3}\\s+\\d+)$/i.test(bodyLines[0])) {
+                                bodyLines.shift();
+                            }
+                            while (bodyLines.length > 0 && /^[\\d.,万千kKmM]+$/.test(bodyLines[bodyLines.length - 1])) {
+                                bodyLines.pop();
+                            }
+                            text = bodyLines.join('\\n').trim();
+                        }
+                        if (!text) continue;
+
+                        const socialCtx = a.querySelector('[data-testid="socialContext"]');
+                        const isRetweet = socialCtx ? /reposted|转帖/i.test(socialCtx.innerText) : false;
+                        out.push({
+                            tweet_id: tweetId,
+                            text: text,
+                            is_retweet: isRetweet,
+                            images: []
+                        });
+                    }
+                    return out;
+                }"""
+            )
+            if not isinstance(rows, list):
+                return []
+            for row in rows:
+                try:
+                    tid = int(row["tweet_id"])
+                    dt = datetime.fromtimestamp(((tid >> 22) + 1288834974657) / 1000, tz=timezone.utc)
+                    row["datetime"] = dt.isoformat()
+                    row["datetime_raw"] = row["datetime"]
+                except (KeyError, TypeError, ValueError):
+                    row["datetime"] = ""
+                    row["datetime_raw"] = ""
+            return [r for r in rows if r.get("datetime")]
+        except Exception:
+            return []
 
     def _parse_tweet(self, tweet: dict, username: str) -> Optional[ContentItem]:
         """Convert raw tweet dict to Horizon ContentItem."""

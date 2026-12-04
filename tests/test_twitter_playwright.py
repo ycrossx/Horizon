@@ -187,3 +187,55 @@ def test_valid_cookie_file_after_malformed_one_keeps_original_numbering(
     assert "with cookie #2" in caplog.text
     assert "with cookie #1" not in caplog.text
     browser.close.assert_awaited_once()
+
+
+def test_explicit_proxy_passed_to_chromium_launch(monkeypatch, tmp_path):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+    import src.scrapers.twitter_playwright as tw_pw
+
+    (tmp_path / "x_cookies_1.json").write_text(
+        json.dumps([{"name": "auth_token", "value": "placeholder", "domain": ".x.com"}]),
+        encoding="utf-8",
+    )
+
+    launched_kwargs: list[dict] = []
+
+    class _RecordingPlaywright:
+        def __init__(self, browser):
+            async def _launch(**kwargs):
+                launched_kwargs.append(kwargs)
+                return browser
+
+            self.chromium = type("Chromium", (), {"launch": staticmethod(_launch)})()
+
+    class _FakeStealth:
+        def use_async(self, ctx_mgr):
+            return ctx_mgr
+
+    browser = _FakeBrowser()
+    fake_pw = _RecordingPlaywright(browser)
+
+    @asynccontextmanager
+    async def fake_async_playwright():
+        yield fake_pw
+
+    monkeypatch.setattr(tw_pw, "PLAYWRIGHT_AVAILABLE", True)
+    monkeypatch.setattr(tw_pw, "Stealth", lambda: _FakeStealth())
+    monkeypatch.setattr(tw_pw, "async_playwright", fake_async_playwright)
+
+    config = tw_pw.TwitterConfig(
+        enabled=True,
+        mode="playwright",
+        users=["karpathy"],
+        fetch_limit=5,
+        cookie_dir=str(tmp_path),
+        cookie_file_pattern="x_cookies_*.json",
+    )
+    scraper = tw_pw.TwitterPlaywrightScraper(config, proxy="http://127.0.0.1:7888")
+    monkeypatch.setattr(scraper, "_scrape_user", AsyncMock(return_value=[]))
+
+    result = asyncio.run(scraper.fetch(SINCE))
+    assert result.status == "empty"
+    assert launched_kwargs == [{"headless": True, "proxy": {"server": "http://127.0.0.1:7888"}}]
+

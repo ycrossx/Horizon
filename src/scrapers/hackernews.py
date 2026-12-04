@@ -8,10 +8,12 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .base import BaseScraper, FetchResult
-from ..models import ContentItem, SourceType, HackerNewsConfig
+from ..extractors.trafilatura import TrafilaturaExtractor
+from ..models import ContentItem, SourceType, HackerNewsConfig, TrafilaturaExtractorConfig
 
 # Max top-level comments to fetch per story
 TOP_COMMENTS_LIMIT = 5
+ARTICLE_MAX_CHARS = 4000
 
 
 def _html_text(value: str) -> str:
@@ -30,6 +32,8 @@ class HackerNewsScraper(BaseScraper):
     def __init__(self, config: HackerNewsConfig, http_client: httpx.AsyncClient):
         super().__init__(config.model_dump(), http_client)
         self.base_url = "https://hacker-news.firebaseio.com/v0"
+        self._extractor = TrafilaturaExtractor(TrafilaturaExtractorConfig())
+        self._extract_semaphore = asyncio.Semaphore(5)
 
     async def fetch(self, since: datetime) -> FetchResult:
         result = FetchResult()
@@ -62,7 +66,24 @@ class HackerNewsScraper(BaseScraper):
         if datetime.fromtimestamp(story["time"], tz=timezone.utc) < since:
             return []
         comments = await self._fetch_comments(story.get("kids", [])[:TOP_COMMENTS_LIMIT])
-        return [self._parse_story(story, comments)]
+        article_text = await self._fetch_article_text(story.get("url"))
+        return [self._parse_story(story, comments, article_text=article_text)]
+
+    async def _fetch_article_text(self, url: Optional[str]) -> Optional[str]:
+        """提取 HN 外链文章正文（跳过站内讨论链接）。"""
+        if not url or "news.ycombinator.com" in url:
+            return None
+        try:
+            async with self._extract_semaphore:
+                text = await self._extractor.extract(url, self.client)
+        except Exception:
+            return None
+        if not text:
+            return None
+        text = text.strip()
+        if len(text) > ARTICLE_MAX_CHARS:
+            text = text[: ARTICLE_MAX_CHARS - 3] + "..."
+        return text
 
     async def _fetch_story(self, story_id: int) -> Optional[dict]:
         response = await self.client.get(f"{self.base_url}/item/{story_id}.json")
@@ -83,17 +104,24 @@ class HackerNewsScraper(BaseScraper):
                 comments.append(r)
         return comments
 
-    def _parse_story(self, story: dict, comments: List[dict]) -> ContentItem:
+    def _parse_story(
+        self,
+        story: dict,
+        comments: List[dict],
+        article_text: Optional[str] = None,
+    ) -> ContentItem:
         story_id = story["id"]
         title = unescape(story.get("title", ""))
         url = story.get("url", f"https://news.ycombinator.com/item?id={story_id}")
         author = story.get("by", "unknown")
         published_at = datetime.fromtimestamp(story["time"], tz=timezone.utc)
 
-        # Build content: original text + top comments
+        # Build content: original text / extracted article + top comments
         parts = []
         if story.get("text"):
             parts.append(_html_text(story["text"]))
+        elif article_text:
+            parts.append(article_text)
 
         if comments:
             parts.append("\n--- Top Comments ---")

@@ -34,7 +34,7 @@ from .ai.analyzer import ContentAnalyzer
 from .ai.summarizer import DailySummarizer
 from .ai.enricher import ContentEnricher, EnrichmentBatchResult
 from .ai.tokens import get_usage_snapshot
-from .processing import ProfileRegistry
+from .processing import ProfileRegistry, pre_classify_items, sanitize_items_html
 from .processing.content import COMMENTS_MARKER, split_content
 from .processing.tools import ToolRegistry
 
@@ -287,6 +287,20 @@ class HorizonOrchestrator:
                     f"{self.icons['merge']} Merged "
                     f"{len(all_items) - len(merged_items)} cross-source duplicates "
                     f"→ {len(merged_items)} unique items\n"
+                )
+
+            # 3.4 Strip HTML tags before pre-classification and AI analysis
+            sanitize_items_html(merged_items)
+
+            # 3.5 Pre-classify items locally before AI analysis
+            pre_counts = pre_classify_items(merged_items, self.profiles)
+            if pre_counts:
+                summary = ", ".join(
+                    f"{profile_id}: {count}"
+                    for profile_id, count in sorted(pre_counts.items())
+                )
+                self.console.print(
+                    f"{self.icons['detail']} Pre-classified before AI: {summary}\n"
                 )
 
             # 4. Analyze with AI

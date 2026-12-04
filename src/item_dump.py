@@ -81,6 +81,39 @@ _SOURCE_ORDER = (
     "google_news",
 )
 
+_DOMAIN_ORDER = ("finance", "tech", "politics", "other")
+
+_DOMAIN_LABELS = {
+    "finance": "全球金融",
+    "tech": "全球前沿科技",
+    "politics": "全球政治",
+    "other": "其他",
+}
+
+_PROFILE_TO_DOMAIN = {
+    "finance-news": "finance",
+    "tech-news": "tech",
+    "tech-blog": "tech",
+    "ai-creator": "tech",
+    "politics-news": "politics",
+}
+
+_CATEGORY_TO_DOMAIN = {
+    "finance": "finance",
+    "economy": "finance",
+    "equities": "finance",
+    "tech": "tech",
+    "ai-ml": "tech",
+    "ai-news": "tech",
+    "ai-tools": "tech",
+    "ai-labs": "tech",
+    "ai-agents": "tech",
+    "oss": "tech",
+    "politics": "politics",
+    "geopolitics": "politics",
+    "world": "politics",
+}
+
 _SOURCE_LABELS = {
     "github": "GitHub",
     "hackernews": "Hacker News",
@@ -141,9 +174,12 @@ a{color:var(--accent)}
 aside{position:sticky;top:24px;align-self:start;max-height:calc(100vh - 48px);overflow:auto}
 .side-title{font-size:11px;letter-spacing:.12em;color:var(--muted);margin:0 0 8px 10px}
 nav{display:flex;flex-direction:column;gap:2px}
-nav a{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 10px;border-radius:8px;color:var(--text);text-decoration:none;font-size:13px}
+nav a{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;border-radius:8px;color:var(--text);text-decoration:none;font-size:13px}
 nav a:hover{background:#eceae4}
 nav a b{font-weight:400;color:var(--muted);font-variant-numeric:tabular-nums}
+nav .nav-domain{margin-top:8px;font-weight:600;color:#16324a}
+nav .nav-domain:first-child{margin-top:0}
+nav .nav-sub{padding-left:20px;font-size:12.5px;color:#4a4e54}
 .side-note{font-size:11.5px;color:var(--muted);margin:16px 10px 0;line-height:1.7}
 .page-head{display:flex;flex-wrap:wrap;gap:16px;justify-content:space-between;align-items:flex-end}
 h1{font-size:21px;font-weight:500;margin:0 0 4px}
@@ -154,10 +190,15 @@ h1{font-size:21px;font-weight:500;margin:0 0 4px}
 .hint{display:block;margin-top:5px;font-size:11px;color:var(--muted);text-align:right}
 .note{margin:14px 0 0;padding-left:10px;border-left:2px solid #d8d5cd;font-size:12px;color:#6d6a63}
 code{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;background:#efeee9;padding:1px 4px;border-radius:4px}
-.group{margin-top:26px}
+.domain-section{margin-top:32px}
+.domain-section[hidden]{display:none}
+.domain-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;background:#eceae4;border-radius:10px;margin-bottom:14px}
+.domain-head h2{margin:0;font-size:16px;font-weight:600;color:#16324a}
+.domain-count{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.group{margin-top:18px}
 .group[hidden],.item[hidden]{display:none}
 .group-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:7px;border-bottom:1px solid var(--border)}
-.group-head h2{margin:0;font-size:14px;font-weight:500}
+.group-head h3{margin:0;font-size:14px;font-weight:500}
 .badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:500}
 .count{font-size:11.5px;color:var(--muted);white-space:nowrap}
 .item{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px 16px;margin-top:10px}
@@ -199,6 +240,7 @@ _JS = """
 const q=document.getElementById('q');
 const items=[...document.querySelectorAll('.item')];
 const groups=[...document.querySelectorAll('.group')];
+const domains=[...document.querySelectorAll('.domain-section')];
 q.addEventListener('input',()=>{
   const v=q.value.trim().toLowerCase();
   let shown=0;
@@ -211,6 +253,11 @@ q.addEventListener('input',()=>{
     const n=g.querySelectorAll('.item:not([hidden])').length;
     g.hidden=n===0;
     g.querySelector('.count').textContent=n+' 条';
+  }
+  for(const d of domains){
+    const n=d.querySelectorAll('.item:not([hidden])').length;
+    d.hidden=n===0;
+    d.querySelector('.domain-count').textContent=n+' 条';
   }
   document.getElementById('shown').textContent=shown;
 });
@@ -308,13 +355,33 @@ def _render_item(index: int, item: ContentItem) -> str:
     )
 
 
-def _render_group(source: str, entries: Sequence[tuple[int, ContentItem]]) -> str:
+def _item_domain(item: ContentItem) -> str:
+    profile_id: Optional[str] = None
+    if item.processing and item.processing.classification:
+        profile_id = item.processing.classification.profile
+    elif isinstance(item.profile, str):
+        profile_id = item.profile
+    elif isinstance(item.profile, list) and item.profile:
+        profile_id = item.profile[0]
+
+    if profile_id and profile_id in _PROFILE_TO_DOMAIN:
+        return _PROFILE_TO_DOMAIN[profile_id]
+
+    raw_cat = str(item.metadata.get("category") or "").strip().lower()
+    if raw_cat in _CATEGORY_TO_DOMAIN:
+        return _CATEGORY_TO_DOMAIN[raw_cat]
+    return "other"
+
+
+def _render_group(
+    domain: str, source: str, entries: Sequence[tuple[int, ContentItem]]
+) -> str:
     label = _SOURCE_LABELS.get(source, source)
     rows = "".join(_render_item(index, item) for index, item in entries)
     return (
-        f'<section class="group" id="src-{html_escape(source)}">'
+        f'<section class="group" id="src-{html_escape(domain)}-{html_escape(source)}">'
         '<div class="group-head">'
-        f'<h2><span class="badge s-{html_escape(source)}">{html_escape(label)}</span></h2>'
+        f'<h3><span class="badge s-{html_escape(source)}">{html_escape(label)}</span></h3>'
         f'<span class="count">{len(entries)} 条</span>'
         "</div>"
         f"{rows}"
@@ -354,32 +421,70 @@ def write_items_html(
     window_hours: Optional[int] = None,
     jsonl_name: Optional[str] = None,
 ) -> Path:
-    """Write a self-contained HTML page grouping every item by source."""
+    """Write a self-contained HTML page grouping items by domain, then by source."""
     all_items = list(items)
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    grouped: dict[str, list[tuple[int, ContentItem]]] = {}
+    # 先按三大类别分组，再在每个大类下按来源分组
+    grouped: dict[str, dict[str, list[tuple[int, ContentItem]]]] = {}
     for index, item in enumerate(all_items, start=1):
-        grouped.setdefault(item.source_type.value, []).append((index, item))
-    order = sorted(
+        domain = _item_domain(item)
+        source = item.source_type.value
+        grouped.setdefault(domain, {}).setdefault(source, []).append((index, item))
+
+    domain_order = sorted(
         grouped,
-        key=lambda source: (
-            _SOURCE_ORDER.index(source) if source in _SOURCE_ORDER else len(_SOURCE_ORDER),
-            source,
-        ),
+        key=lambda d: (_DOMAIN_ORDER.index(d) if d in _DOMAIN_ORDER else len(_DOMAIN_ORDER), d),
     )
 
     with_content = sum(1 for item in all_items if (item.content or "").strip())
-    sections = "".join(_render_group(source, grouped[source]) for source in order)
-    nav = "".join(
-        f'<a href="#src-{html_escape(source)}"><span>'
-        f'{html_escape(_SOURCE_LABELS.get(source, source))}</span>'
-        f"<b>{len(grouped[source])}</b></a>"
-        for source in order
-    )
+    domain_sections = []
+    nav_parts = []
+    total_source_groups = 0
+
+    for domain in domain_order:
+        source_map = grouped[domain]
+        source_order = sorted(
+            source_map,
+            key=lambda source: (
+                _SOURCE_ORDER.index(source) if source in _SOURCE_ORDER else len(_SOURCE_ORDER),
+                source,
+            ),
+        )
+        total_source_groups += len(source_order)
+        domain_total = sum(len(source_map[s]) for s in source_order)
+        domain_label = _DOMAIN_LABELS.get(domain, domain)
+
+        nav_parts.append(
+            f'<a class="nav-domain" href="#dom-{html_escape(domain)}">'
+            f"<span>{html_escape(domain_label)}</span>"
+            f"<b>{domain_total}</b></a>"
+        )
+        sub_sections = []
+        for source in source_order:
+            entries = source_map[source]
+            nav_parts.append(
+                f'<a class="nav-sub" href="#src-{html_escape(domain)}-{html_escape(source)}">'
+                f"<span>{html_escape(_SOURCE_LABELS.get(source, source))}</span>"
+                f"<b>{len(entries)}</b></a>"
+            )
+            sub_sections.append(_render_group(domain, source, entries))
+
+        domain_sections.append(
+            f'<section class="domain-section" id="dom-{html_escape(domain)}">'
+            '<div class="domain-head">'
+            f"<h2>{html_escape(domain_label)}</h2>"
+            f'<span class="domain-count">{domain_total} 条</span>'
+            "</div>"
+            f'{"".join(sub_sections)}'
+            "</section>"
+        )
+
+    sections = "".join(domain_sections)
+    nav = "".join(nav_parts)
 
     window_text = f"时间窗口 {window_hours} 小时 · " if window_hours is not None else ""
-    source_text = f"{len(order)} 个来源 · " if all_items else ""
+    source_text = f"{len(domain_order)} 个大类 · {total_source_groups} 个来源分组 · " if all_items else ""
     jsonl_link = (
         f'<br><a href="{html_escape(jsonl_name)}">原始 JSONL</a>' if jsonl_name else ""
     )
@@ -391,7 +496,7 @@ def write_items_html(
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
         f"<title>Horizon 抓取结果 · {generated}</title>\n"
         f"<style>{_CSS}</style>\n</head>\n<body>\n"
-        '<div class="layout">\n<aside>\n<div class="side-title">来源</div>\n'
+        '<div class="layout">\n<aside>\n<div class="side-title">分类与来源</div>\n'
         f"<nav>{nav}</nav>\n"
         f'<p class="side-note">{len(all_items)} 条 · 窗口 {window_hours if window_hours is not None else "—"} 小时'
         f"{jsonl_link}</p>\n</aside>\n<main>\n"

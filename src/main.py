@@ -21,6 +21,7 @@ from .item_dump import (
 )
 from .storage.manager import ConfigError, StorageManager
 from .orchestrator import HorizonOrchestrator
+from .processing import pre_classify_items, sanitize_items_html
 from .collection_window import collection_hours
 from .models import AIProvider
 
@@ -137,6 +138,9 @@ def main():
         if args.dump_items:
             since = datetime.now(timezone.utc) - timedelta(hours=window)
             items = asyncio.run(orchestrator.fetch_all_sources(since))
+            items = orchestrator.merge_cross_source_duplicates(items)
+            sanitize_items_html(items)
+            pre_counts = pre_classify_items(items, orchestrator.profiles)
             report = orchestrator.last_fetch_report
             print_fetch_report(report, console)
             print_items(items, console)

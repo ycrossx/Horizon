@@ -308,17 +308,73 @@ Schedule Horizon with **GitHub Actions** using the [daily workflow template](.gi
 
 ## Supported Sources
 
-| Source | What it fetches | Comments |
-|--------|----------------|----------|
-| **Hacker News** | Top stories by score | Yes (top N comments) |
-| **RSS / Atom** | Any RSS or Atom feed | — |
-| **Reddit** | Subreddits + user posts | Yes (top N comments) |
-| **Telegram** | Public channel messages | — |
-| **Twitter / X** | User timelines + keyword searches (Apify) | Yes (top N replies) |
-| **GitHub** | User events & repo releases | — |
-| **OpenBB** | Financial company news by watchlist/provider | — |
-| **GDELT** | News matching a search query | — |
-| **Google News** | News search via RSS | — |
+| Source | Config Key | What it fetches | Comments | Extra Deps / Credentials |
+|--------|-----------|----------------|----------|--------------------------|
+| **RSS / Atom** | `sources.rss` | Any RSS or Atom feed (with optional full-text extraction) | — | None (optional API key for cloud extractors) |
+| **Hacker News** | `sources.hackernews` | Top stories filtered by score | Yes (top N comments) | None |
+| **GitHub** | `sources.github` | User events, repo releases, and Trending repos | — | Optional `GITHUB_TOKEN` (higher rate limit) |
+| **Reddit** | `sources.reddit` | Subreddit posts and user submissions | Yes (top N comments) | None |
+| **Telegram** | `sources.telegram` | Public channel messages (with RSS mirror fallback) | — | None |
+| **Twitter / X** | `sources.twitter` | User timelines and keyword searches | Yes (top N replies) | `apify` needs `APIFY_TOKEN`; `playwright` needs cookies + `twitter` extra |
+| **OpenBB** | `sources.openbb` | Financial company news and SEC filings by watchlist | — | `openbb` extra; provider-specific API keys if needed |
+| **GDELT** | `sources.gdelt` | Global news matching a GDELT 2.0 DOC API query | — | None (key-less, subject to rate limits) |
+| **Google News** | `sources.google_news` | News search via Google News RSS | — | None |
+
+> All sources share common fields: `enabled` (toggle), `category` (label for grouping), and `profile` (target profile such as `finance-news`, `tech-news`, `tech-blog`, or `politics-news`; binding a single explicit profile enables deterministic pre-classification before AI, skipping AI classification calls). Before entering AI stages, Horizon also performs cross-source URL deduplication and strips HTML tags from titles and content to save tokens.
+
+### Detailed Source Reference
+
+#### 1. RSS / Atom (`sources.rss[]`)
+* **How it works**: Parses RSS/Atom feeds via `feedparser` and optionally fetches full article text using the configured extractor.
+* **Fields**:
+  * `name` (`str`, required): Display name of the feed.
+  * `url` (`HttpUrl`, required): Feed URL.
+  * `enabled` (`bool`, default `true`), `category` (`str | null`), `profile` (`str | list[str] | null`).
+  * `content_extractor` (`str | null`, default `null`): Full-text extractor — `"trafilatura"` (built-in local), `"firecrawl"` (`FIRECRAWL_API_KEY`), `"outcrawl"` (`OUTCRAWL_API_KEY`), or `"specstream"` (`SPECSTREAM_API_KEY`).
+
+#### 2. Hacker News (`sources.hackernews`)
+* **How it works**: Fetches Top Stories from the official Firebase API, filters by score, and collects top comments.
+* **Fields**: `enabled` (`true`), `fetch_top_stories` (`int`, default `30`), `min_score` (`int`, default `100`), `category`, `profile`.
+
+#### 3. GitHub (`sources.github[]`)
+* **How it works**: Supports three modes: GitHub Trending, public user events, and repository releases.
+* **Fields**:
+  * `type` (`str`, required): `"trending"`, `"user_events"`, or `"repo_releases"`.
+  * `username` (`str | null`): Required for `"user_events"`.
+  * `owner` / `repo` (`str | null`): Required for `"repo_releases"`.
+  * `language` (`str | null`): Optional language filter for `"trending"`.
+  * `since` (`str`, default `"daily"`): `"daily"`, `"weekly"`, or `"monthly"` for `"trending"`.
+  * `fetch_limit` (`int`, default `25`), `enabled` (`true`), `category`, `profile`.
+
+#### 4. Reddit (`sources.reddit`)
+* **How it works**: Fetches subreddit posts and user submissions with multi-tier fallback (old HTML, JSON, RSS) and top comments.
+* **Top-level fields**: `enabled` (`true`), `fetch_comments` (`int`, default `5`, `0` to disable).
+* **`subreddits[]` item fields**: `subreddit` (required), `enabled` (`true`), `sort` (`"hot"` | `"new"` | `"top"` | `"rising"`, default `"hot"`), `time_filter` (`"hour"` | `"day"` | `"week"` | `"month"` | `"year"` | `"all"`, default `"day"`), `fetch_limit` (`25`), `min_score` (`10`), `category`, `profile`.
+* **`users[]` item fields**: `username` (without `u/`, required), `enabled` (`true`), `sort` (`"new"`), `fetch_limit` (`10`), `category`, `profile`.
+
+#### 5. Telegram (`sources.telegram`)
+* **How it works**: Scrapes public channel previews (`t.me/s/<channel>`) without an account or bot token, falling back to public RSS mirrors if unreachable.
+* **Top-level fields**: `enabled` (`true`), `mirror_fallback` (`bool`, default `true`).
+* **`channels[]` item fields**: `channel` (username, required), `enabled` (`true`), `fetch_limit` (`20`), `category`, `profile`.
+
+#### 6. Twitter / X (`sources.twitter`)
+* **How it works**: Supports cloud scraping via Apify (`"apify"`) or free local browser scraping via Playwright (`"playwright"`).
+* **Fields**: `enabled` (`true`), `mode` (`"apify"` | `"playwright"`, default `"apify"`), `users` (`list[str]`), `keywords` (`list[str]`, Apify only), `fetch_limit` (`10`), `fetch_reply_text` (`false`), `max_replies_per_tweet` (`3`), `max_tweets_to_expand` (`10`), `reply_min_likes` (`0`), `apify_token_env` (`"APIFY_TOKEN"`), `actor_id` (`"altimis~scweet"`), `cookie_dir` (`"data"`), `cookie_file_pattern` (`"x_cookies_*.json"`), `category`, `profile`.
+
+#### 7. OpenBB (`sources.openbb`)
+* **How it works**: Uses the optional `openbb` SDK to fetch ticker-level company news and regulatory filings by watchlist.
+* **Top-level fields**: `enabled` (`true`), `fetch_filings` (`false`), `filings_provider` (`"sec"`).
+* **`watchlists[]` item fields**: `name` (required), `symbols` (`list[str]`), `enabled` (`true`), `provider` (default `"yfinance"`, e.g. `"fmp"`, `"benzinga"`), `fetch_limit` (`20`), `category`, `profile`.
+
+#### 8. GDELT (`sources.gdelt`)
+* **How it works**: Queries the key-less GDELT 2.0 DOC API for global news articles matching a search expression. Currently configured as a single object under `sources.gdelt`.
+* **Fields**: `enabled` (`false`), `query` (`"artificial intelligence"`), `mode` (`"ArtList"`), `max_records` (`75`, API cap `250`), `timespan` (`str | null`), `language` (`str | null`), `country` (`str | null`), `category`, `profile`.
+
+#### 9. Google News (`sources.google_news`)
+* **How it works**: Queries Google News RSS search and decodes article URLs. Configured as a single object under `sources.google_news` (multiple queries can alternatively be added directly as entries in `sources.rss`).
+* **Fields**: `enabled` (`false`), `query` (`"artificial intelligence"`), `language` (`"en"`), `country` (`"US"`), `ceid` (`str | null`, defaults to `"{country}:{language}"`), `max_results` (`100`), `category`, `profile`.
+
+> **Retired source**: `sources.ossinsight` (OSS Insight) shut down on 2026-12-04 and is ignored at runtime while remaining accepted for backward config compatibility.
 
 ## Where Your Briefing Goes
 

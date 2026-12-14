@@ -52,6 +52,19 @@ _SKIP_TEXT_TAGS = frozenset({"script", "style"})
 _HTML_TAG_PATTERN = re.compile(r"</?[a-zA-Z][^>]*>")
 _HTML_ENTITY_PATTERN = re.compile(r"&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z]+);")
 
+# 常见的反爬验证页与纯付费墙拦截文本特征（小写匹配）
+_NOISE_CONTENT_PHRASES = (
+    "performing security verification",
+    "enable javascript and cookies to continue",
+    "checking your browser before accessing",
+    "attention required! | cloudflare",
+    "verify you are human",
+    "access options access nature",
+    "subscribe to this journal",
+    "already a subscriber? sign in",
+)
+_NOISE_MAX_CHARS = 1500
+
 
 class _HTMLTextExtractor(HTMLParser):
     """将 HTML 片段转为保留段落换行的纯文本。"""
@@ -110,8 +123,17 @@ def strip_html_tags(text: str, *, single_line: bool = False) -> str:
     return re.sub(r"\n{3,}", "\n\n", joined).strip()
 
 
+def is_noise_content(text: str) -> bool:
+    """判断抓取的正文是否为反爬验证页或纯付费墙拦截提示。"""
+    stripped = text.strip()
+    if not stripped or len(stripped) > _NOISE_MAX_CHARS:
+        return False
+    lowered = stripped.lower()
+    return any(phrase in lowered for phrase in _NOISE_CONTENT_PHRASES)
+
+
 def sanitize_items_html(items: Sequence["ContentItem"]) -> int:
-    """在送入 AI 或导出前就地清理条目 title 与 content 中的 HTML 标签。"""
+    """在送入 AI 或导出前就地清理条目 HTML 标签及反爬/付费墙噪声正文。"""
     cleaned_count = 0
     for item in items:
         changed = False
@@ -121,6 +143,8 @@ def sanitize_items_html(items: Sequence["ContentItem"]) -> int:
             changed = True
         if item.content is not None:
             new_content = strip_html_tags(item.content, single_line=False)
+            if is_noise_content(new_content):
+                new_content = ""
             if new_content != item.content:
                 item.content = new_content
                 changed = True

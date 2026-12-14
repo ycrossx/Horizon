@@ -298,17 +298,115 @@ docker compose run --rm horizon [OPTIONS]
 
 ## 支持的信息源
 
-| 信息源 | 抓取内容 | 评论收集 |
-|--------|---------|---------|
-| **Hacker News** | 按分数排序的热门文章 | 支持（前 N 条评论） |
-| **RSS / Atom** | 任意 RSS 或 Atom 订阅源 | — |
-| **Reddit** | Subreddit 帖子 + 用户动态 | 支持（前 N 条评论） |
-| **Telegram** | 公开频道消息 | — |
-| **Twitter / X** | 用户推文 + 关键词搜索（Apify） | 支持（前 N 条回复） |
-| **GitHub** | 用户动态 & 仓库 Release | — |
-| **OpenBB** | 按观察列表 / provider 抓取金融公司新闻 | — |
-| **GDELT** | 按查询搜索新闻 | — |
-| **Google News** | 通过 RSS 搜索新闻 | — |
+| 信息源 | 配置键 | 抓取内容 | 评论收集 | 额外依赖 / 凭证 |
+|--------|--------|---------|---------|----------------|
+| **RSS / Atom** | `sources.rss` | 任意 RSS 或 Atom 订阅源（支持全文提取） | — | 无（高级提取器可选 API Key） |
+| **Hacker News** | `sources.hackernews` | 按分数排序的热门故事 | 支持（前 N 条评论） | 无 |
+| **GitHub** | `sources.github` | 用户动态、仓库 Release、每日/每周热门榜 | — | 可选 `GITHUB_TOKEN`（提高速率限制） |
+| **Reddit** | `sources.reddit` | Subreddit 帖子与指定用户动态 | 支持（前 N 条评论） | 无 |
+| **Telegram** | `sources.telegram` | 公开频道消息（支持镜像回退） | — | 无 |
+| **Twitter / X** | `sources.twitter` | 用户推文与关键词搜索 | 支持（前 N 条回复） | `apify` 需 `APIFY_TOKEN`；`playwright` 需本地 Cookie 与 `twitter` extra |
+| **OpenBB** | `sources.openbb` | 按观察列表抓取金融公司新闻与 SEC 公告 | — | 需安装 `openbb` extra；部分数据源需对应 Key |
+| **GDELT** | `sources.gdelt` | GDELT 2.0 DOC API 全球新闻检索 | — | 无（免费免 Key，注意速率限制） |
+| **Google News** | `sources.google_news` | Google News RSS 关键词新闻搜索 | — | 无 |
+
+> 所有信息源均支持通用字段：`enabled`（是否启用）、`category`（自定义分类标签，用于摘要分组）与 `profile`（绑定至指定评估 Profile，如 `finance-news`、`tech-news`、`tech-blog`、`politics-news`；设为单一明确值时，系统会在入 AI 前完成本地归类并跳过 AI 分类步骤）。入 AI 前系统还会自动执行跨源 URL 去重与 HTML 标签剥离以节省 Token。
+
+### 各信息源详细配置说明
+
+#### 1. RSS / Atom (`sources.rss[]`)
+* **机制**：通过 `feedparser` 拉取任意 RSS/Atom 订阅源；若开启 `content_extractor`，会进一步抓取原文网页并提取干净正文。
+* **字段说明**：
+  * `name` (`str`，必填)：信息源显示名称（如 `"BBC Business"`）。
+  * `url` (`HttpUrl`，必填)：RSS/Atom 地址。
+  * `enabled` (`bool`，默认 `true`)：是否启用。
+  * `category` (`str | null`，默认 `null`)：分类标签（如 `"finance"`、`"tech"`、`"politics"`）。
+  * `content_extractor` (`str | null`，默认 `null`)：全文提取器，支持 `"trafilatura"`（本地免费内置）、`"firecrawl"`（需 `FIRECRAWL_API_KEY`）、`"outcrawl"`（需 `OUTCRAWL_API_KEY`）、`"specstream"`（需 `SPECSTREAM_API_KEY`）。
+  * `profile` (`str | list[str] | null`，默认 `null`)：绑定的处理 Profile。
+* **注意事项**：对有严格反爬或付费墙的站点（如部分商业付费媒体），建议移除 `content_extractor` 仅使用 RSS 摘要，或更换支持全文抓取的源。
+
+#### 2. Hacker News (`sources.hackernews`)
+* **机制**：通过官方 Firebase API 获取 Top Stories，按分数过滤并抓取前排高赞评论。
+* **字段说明**：
+  * `enabled` (`bool`，默认 `true`)：是否启用。
+  * `fetch_top_stories` (`int`，默认 `30`)：拉取的 Top Stories 数量上限。
+  * `min_score` (`int`，默认 `100`)：最低点赞分数阈值。
+  * `category` (`str | null`，默认 `null`)：分类标签。
+  * `profile` (`str | list[str] | null`，默认 `null`)：绑定的处理 Profile。
+
+#### 3. GitHub (`sources.github[]`)
+* **机制**：支持 3 种抓取模式：GitHub Trending 榜单、指定用户的公开事件、指定仓库的 Release 发布。
+* **字段说明**：
+  * `type` (`str`，必填)：`"trending"` | `"user_events"` | `"repo_releases"`。
+  * `username` (`str | null`)：`user_events` 模式必填，目标 GitHub 用户名。
+  * `owner` / `repo` (`str | null`)：`repo_releases` 模式必填，仓库所有者与名称。
+  * `language` (`str | null`)：`trending` 模式可选，按编程语言筛选（`null` 表示全语言）。
+  * `since` (`str`，默认 `"daily"`)：`trending` 模式时间范围（`"daily"` / `"weekly"` / `"monthly"`）。
+  * `fetch_limit` (`int`，默认 `25`)：最多抓取条数。
+  * `enabled` (`bool`，默认 `true`)、`category`、`profile`：同通用字段。
+
+#### 4. Reddit (`sources.reddit`)
+* **机制**：通过旧版页面、JSON 接口及 RSS 多级回退抓取 Subreddit 热帖与用户发帖，并抓取高赞评论。
+* **顶层字段**：
+  * `enabled` (`bool`，默认 `true`)：是否启用。
+  * `fetch_comments` (`int`，默认 `5`)：每篇帖子抓取的热门评论数（设为 `0` 禁用）。
+  * `subreddits` (`list`)：Subreddit 订阅列表，每项支持 `subreddit`（必填）、`enabled`（`true`）、`sort`（`"hot"` / `"new"` / `"top"` / `"rising"`，默认 `"hot"`）、`time_filter`（`"hour"` / `"day"` / `"week"` / `"month"` / `"year"` / `"all"`，默认 `"day"`）、`fetch_limit`（默认 `25`）、`min_score`（默认 `10`）、`category`、`profile`。
+  * `users` (`list`)：用户动态列表，每项支持 `username`（不含 `u/` 前缀，必填）、`enabled`、`sort`（默认 `"new"`）、`fetch_limit`（默认 `10`）、`category`、`profile`。
+
+#### 5. Telegram (`sources.telegram`)
+* **机制**：直接解析公开频道网页预览（`t.me/s/<channel>`），无需登录或 Bot Token；若直连受阻，自动回退到公共 RSS 镜像。
+* **顶层字段**：
+  * `enabled` (`bool`，默认 `true`)：是否启用。
+  * `mirror_fallback` (`bool`，默认 `true`)：`t.me` 不可达时是否回退到公共 RSS 镜像。
+  * `channels` (`list`)：频道列表，每项支持 `channel`（频道用户名，如 `"zaihuapd"`）、`enabled`（`true`）、`fetch_limit`（默认 `20`）、`category`、`profile`。
+
+#### 6. Twitter / X (`sources.twitter`)
+* **机制**：支持付费云端抓取（`apify`）和本地免费浏览器抓取（`playwright`）两种模式。
+* **字段说明**：
+  * `enabled` (`bool`，默认 `true`)：是否启用。
+  * `mode` (`str`，默认 `"apify"`)：`"apify"`（需环境变量 `APIFY_TOKEN`，支持关键词搜索）或 `"playwright"`（免费，使用本地 Cookie 文件，跳过 `keywords`）。
+  * `users` (`list[str]`)：监听的 X 用户名列表（不含 `@`）。
+  * `keywords` (`list[str]`)：搜索关键词列表（仅 `apify` 模式生效）。
+  * `fetch_limit` (`int`，默认 `10`)：单用户/关键词抓取上限。
+  * `fetch_reply_text` (`bool`，默认 `false`)：是否二阶段展开重要推文的回复讨论。
+  * `max_replies_per_tweet` (`int`，默认 `3`)、`max_tweets_to_expand` (`int`，默认 `10`)、`reply_min_likes` (`int`，默认 `0`)：回复展开控制参数。
+  * `apify_token_env`（默认 `"APIFY_TOKEN"`）、`actor_id`（默认 `"altimis~scweet"`）：Apify 模式参数。
+  * `cookie_dir`（默认 `"data"`）、`cookie_file_pattern`（默认 `"x_cookies_*.json"`）：Playwright 模式 Cookie 路径参数。
+  * `category`、`profile`：同通用字段。
+
+#### 7. OpenBB (`sources.openbb`)
+* **机制**：调用可选的 `openbb` SDK 按股票代码观察列表（Watchlist）抓取公司新闻及 SEC 财报文件。
+* **字段说明**：
+  * `enabled` (`bool`，默认 `true`)：是否启用。
+  * `fetch_filings` (`bool`，默认 `false`)：是否同时抓取监管公告/财报。
+  * `filings_provider` (`str`，默认 `"sec"`)：公告数据源。
+  * `watchlists` (`list`)：观察列表，每项包含 `name`（列表名称）、`symbols`（股票代码列表如 `["AAPL", "NVDA"]`）、`enabled`（`true`）、`provider`（如 `"yfinance"`、`"fmp"`、`"benzinga"` 等，默认 `"yfinance"`）、`fetch_limit`（默认 `20`）、`category`、`profile`。
+* **注意**：需先安装 `uv sync --extra openbb`，部分 provider 的 API Key 由 OpenBB 自身环境变量解析。
+
+#### 8. GDELT (`sources.gdelt`)
+* **机制**：调用免 Key 的 GDELT 2.0 DOC API 检索全球突发新闻。目前在 `sources.gdelt` 下为单实例配置。
+* **字段说明**：
+  * `enabled` (`bool`，默认 `false`)：是否启用。
+  * `query` (`str`，默认 `"artificial intelligence"`)：检索关键词表达式。
+  * `mode` (`str`，默认 `"ArtList"`)：GDELT DOC API 模式。
+  * `max_records` (`int`，默认 `75`，API 上限 `250`)：单次最大返回条数。
+  * `timespan` (`str | null`，默认 `null`)：时间跨度（如 `"24h"`），不填则按系统采集窗口。
+  * `language` (`str | null`，默认 `null`)：源语言过滤（如 `"english"`）。
+  * `country` (`str | null`，默认 `null`)：来源国家过滤。
+  * `category`、`profile`：同通用字段。
+
+#### 9. Google News (`sources.google_news`)
+* **机制**：通过构造 Google News RSS 搜索请求抓取新闻并自动解码跳转链接。目前在 `sources.google_news` 下为单实例配置（若需多个不同主题的 Google News 查询，也可直接将 Google News RSS URL 添加到 `sources.rss` 列表中）。
+* **字段说明**：
+  * `enabled` (`bool`，默认 `false`)：是否启用。
+  * `query` (`str`，默认 `"artificial intelligence"`)：搜索关键词。
+  * `language` (`str`，默认 `"en"`)：界面语言参数（`hl`）。
+  * `country` (`str`，默认 `"US"`)：国家/地区参数（`gl`）。
+  * `ceid` (`str | null`，默认 `null`)：区域语言组合（留空时自动拼接为 `"{country}:{language}"`）。
+  * `max_results` (`int`，默认 `100`)：最多返回条数。
+  * `category`、`profile`：同通用字段。
+
+> **注（已下线源）**：`sources.ossinsight`（OSS Insight）因上游服务于 2026-12-04 关停，已从活跃采集器中移除；旧配置中若保留该字段仍可加载但会被忽略。
 
 ## 日报可以去哪里
 

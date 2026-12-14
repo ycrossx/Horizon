@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, TypeVar
 
@@ -35,6 +36,28 @@ from ..processing.profiles import LoadedProfile, ProfileBlock, ProfileRegistry
 from ..processing.tools import ToolRegistry, ToolResult
 
 logger = logging.getLogger(__name__)
+
+# 清除模型偶发写入正文中的内部工具引用 ID（如 "（tool-1-1、tool-1-2）"、"(tool-2-1)"）
+_INLINE_TOOL_REF_GROUP_RE = re.compile(
+    r"\s*[\(\（\[\【]\s*"
+    r"(?:(?:见|来源|参考|see|source|ref)[:：]?\s*)?"
+    r"`?tool-\d+-\d+`?"
+    r"(?:\s*[、,，;；/&和与]\s*`?tool-\d+-\d+`?)*"
+    r"\s*[\)\）\]\】]",
+    re.IGNORECASE,
+)
+_BARE_TOOL_REF_RE = re.compile(r"`?tool-\d+-\d+`?", re.IGNORECASE)
+
+
+def _strip_inline_tool_refs(text: str) -> str:
+    """移除富化正文中泄漏的内部 tool-x-y 引用标记。"""
+    if "tool-" not in text.lower():
+        return text
+    cleaned = _INLINE_TOOL_REF_GROUP_RE.sub("", text)
+    cleaned = _BARE_TOOL_REF_RE.sub("", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[ \t]+([，。；：、！？,.])", r"\1", cleaned)
+    return cleaned.strip()
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 
@@ -451,6 +474,7 @@ class ContentEnricher:
         configured_by_id = {block.id: block for block in configured_blocks}
         for generated_block in blocks:
             generated_block.primary = configured_by_id[generated_block.id].primary
+            generated_block.content = _strip_inline_tool_refs(generated_block.content)
         return GeneratedArtifact(title=title, blocks=blocks)
 
     @staticmethod

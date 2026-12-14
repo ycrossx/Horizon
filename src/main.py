@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from rich.console import Console
 
 from ._cli import add_data_dir_arguments, add_log_level_argument
+from .agent_export import write_agent_prompt_pack
 from .console_icons import get_icons
 from .logging_config import configure_logging
 from .item_dump import (
@@ -21,7 +22,7 @@ from .item_dump import (
 )
 from .storage.manager import ConfigError, StorageManager
 from .orchestrator import HorizonOrchestrator
-from .processing import pre_classify_items, sanitize_items_html
+from .processing import pre_classify_items, pre_dedup_by_title, sanitize_items_html
 from .collection_window import collection_hours
 from .models import AIProvider
 
@@ -61,6 +62,16 @@ def main():
 
     parser = argparse.ArgumentParser(description="Horizon - AI-Driven Information Aggregation System")
     parser.add_argument("--hours", type=_hours_argument, help="Force fetch from last N hours")
+    parser.add_argument(
+        "--mode",
+        choices=("api", "agent"),
+        default="api",
+        help=(
+            "Execution mode: 'api' (default) runs full AI scoring/summarization via configured API; "
+            "'agent' runs fetch/clean/classify/pre-dedup only and exports a standalone HTML preview "
+            "plus an Agent prompt pack for local agents (e.g. Gemini, Codex)."
+        ),
+    )
     parser.add_argument(
         "--dump-items",
         action="store_true",
@@ -135,15 +146,17 @@ def main():
 
         orchestrator = HorizonOrchestrator(config, storage, console=console)
 
-        if args.dump_items:
+        if args.dump_items or args.mode == "agent":
             since = datetime.now(timezone.utc) - timedelta(hours=window)
             items = asyncio.run(orchestrator.fetch_all_sources(since))
             items = orchestrator.merge_cross_source_duplicates(items)
             sanitize_items_html(items)
-            pre_counts = pre_classify_items(items, orchestrator.profiles)
+            pre_classify_items(items, orchestrator.profiles)
+            items, title_dedup_removed = pre_dedup_by_title(items)
             report = orchestrator.last_fetch_report
             print_fetch_report(report, console)
-            print_items(items, console)
+            if args.dump_items:
+                print_items(items, console)
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             output_path = Path("output") / f"items-{stamp}.jsonl"
             written = write_items_jsonl(items, output_path)
@@ -154,10 +167,29 @@ def main():
                 window_hours=window,
                 jsonl_name=output_path.name,
             )
-            console.print(
-                f"\n[bold]{written} items written to {output_path}[/bold]\n"
-                f"[bold]HTML report: {html_path}[/bold]"
-            )
+            if args.mode == "agent":
+                primary_lang = config.ai.languages[0] if config.ai.languages else "zh"
+                pack_path = write_agent_prompt_pack(
+                    items,
+                    config,
+                    orchestrator.profiles,
+                    Path("output") / f"agent-prompt-{stamp}.md",
+                    language=primary_lang,
+                    html_report_name=html_path.name,
+                )
+                console.print(
+                    f"\n[bold green]{icons['success']} Agent export ready (0 API calls)[/bold green]\n"
+                    f"  • 预去重合并: {title_dedup_removed} 条，保留 {written} 条候选资讯\n"
+                    f"  • 分类预览网页: [cyan]{html_path}[/cyan]\n"
+                    f"  • 原始数据 JSONL: [cyan]{output_path}[/cyan]\n"
+                    f"  • 本地 Agent 指令包: [cyan]{pack_path}[/cyan]\n"
+                    f"  • 提示: 将指令包交给 Gemini/Codex 生成日报后，运行 [bold]python -m src.archive_html[/bold] 即可并入局域网历史归档。"
+                )
+            else:
+                console.print(
+                    f"\n[bold]{written} items written to {output_path}[/bold]\n"
+                    f"[bold]HTML report: {html_path}[/bold]"
+                )
             sys.exit(1 if report and report.all_failed else 0)
 
         asyncio.run(orchestrator.run(force_hours=window))

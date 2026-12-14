@@ -7,9 +7,9 @@
   "match": "match.md",
   "analysis": "analysis.md",
   "content": {
-    "analysis_max_chars": 4000,
+    "analysis_max_chars": 1500,
     "enrichment_max_chars": 8000,
-    "sampling": "prefix"
+    "sampling": "head-middle-tail"
   },
   "enrichment": {
     "prompt": "enrichment.md",

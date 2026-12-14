@@ -11,6 +11,7 @@ from urllib.parse import unquote_plus, urlsplit
 import httpx
 from rich.console import Console
 
+from .archive_html import build_html_archive
 from .console_icons import get_icons
 from .models import Config, ContentItem
 from .storage.manager import StorageManager, safe_output_path
@@ -34,7 +35,12 @@ from .ai.analyzer import ContentAnalyzer
 from .ai.summarizer import DailySummarizer
 from .ai.enricher import ContentEnricher, EnrichmentBatchResult
 from .ai.tokens import get_usage_snapshot
-from .processing import ProfileRegistry, pre_classify_items, sanitize_items_html
+from .processing import (
+    ProfileRegistry,
+    pre_classify_items,
+    pre_dedup_by_title,
+    sanitize_items_html,
+)
 from .processing.content import COMMENTS_MARKER, split_content
 from .processing.tools import ToolRegistry
 
@@ -289,11 +295,20 @@ class HorizonOrchestrator:
                     f"→ {len(merged_items)} unique items\n"
                 )
 
-            # 3.4 Strip HTML tags before pre-classification and AI analysis
+            # 3.4 Strip HTML tags & anti-bot/paywall noise before pre-classification and AI analysis
             sanitize_items_html(merged_items)
 
             # 3.5 Pre-classify items locally before AI analysis
             pre_counts = pre_classify_items(merged_items, self.profiles)
+
+            # 3.6 Local title similarity deduplication before AI analysis
+            merged_items, title_dedup_removed = pre_dedup_by_title(merged_items)
+            if title_dedup_removed:
+                pre_counts = pre_classify_items(merged_items, self.profiles)
+                self.console.print(
+                    f"{self.icons['merge']} Pre-AI title dedup merged "
+                    f"{title_dedup_removed} similar items → {len(merged_items)} items"
+                )
             if pre_counts:
                 summary = ", ".join(
                     f"{profile_id}: {count}"
@@ -350,6 +365,21 @@ class HorizonOrchestrator:
                 self.console.print(
                     f"{self.icons['save']} Saved {lang.upper()} summary to: {summary_path}\n"
                 )
+
+                # Build/update static HTML archive (data/archive/) for LAN browsing & history search
+                try:
+                    archive_index, archive_pages = build_html_archive(
+                        self.storage.summaries_dir,
+                        self.storage.data_dir / "archive",
+                    )
+                    self.console.print(
+                        f"{self.icons['document']} Updated HTML archive: "
+                        f"{archive_index} ({len(archive_pages)} issues)\n"
+                    )
+                except Exception as e:
+                    self.console.print(
+                        f"[yellow]{self.icons['warning']} Failed to update HTML archive: {e}[/yellow]\n"
+                    )
 
                 # Copy to docs/ for GitHub Pages
                 try:
@@ -696,8 +726,13 @@ class HorizonOrchestrator:
         if len(items) <= 1:
             return items
 
-        from .ai.prompting.deduplication import TOPIC_DEDUP_SYSTEM, TOPIC_DEDUP_USER
+        from .ai.prompting.deduplication import (
+            TOPIC_DEDUP_USER,
+            load_topic_dedup_system,
+        )
         from .ai.utils import parse_json_response
+
+        dedup_system_prompt = load_topic_dedup_system(self.config.processing.profiles_dir)
 
         # Build the item list for the prompt
         lines = []
@@ -710,15 +745,34 @@ class HorizonOrchestrator:
 
         try:
             ai_client = self.ai_client
+            dedup_user_prompt = TOPIC_DEDUP_USER.format(items=items_text)
             response = await ai_client.complete(
-                system=TOPIC_DEDUP_SYSTEM,
-                user=TOPIC_DEDUP_USER.format(items=items_text),
+                system=dedup_system_prompt,
+                user=dedup_user_prompt,
+                temperature=0,
             )
             result = parse_json_response(response)
             if result is None:
+                repair_response = await ai_client.complete(
+                    system=dedup_system_prompt,
+                    user=(
+                        dedup_user_prompt
+                        + "\n\nYour previous response was not valid JSON. "
+                        'Return ONLY a valid JSON object matching {"duplicates": [[...]]}.'
+                    ),
+                    temperature=0,
+                )
+                result = parse_json_response(repair_response)
+            if result is None:
+                fallback_items, fallback_removed = pre_dedup_by_title(items, threshold=0.6)
                 if log:
-                    self.console.print("[yellow]  dedup: could not parse AI response, skipping[/yellow]")
-                return items
+                    if fallback_removed:
+                        self.console.print(
+                            f"[yellow]  dedup: could not parse AI response, fell back to title dedup (-{fallback_removed} items)[/yellow]"
+                        )
+                    else:
+                        self.console.print("[yellow]  dedup: could not parse AI response, skipping[/yellow]")
+                return fallback_items
 
             duplicate_groups = result.get("duplicates", [])
         except AIProviderUnavailableError:

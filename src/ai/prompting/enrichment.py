@@ -13,13 +13,17 @@ GROUNDING_RULES = f"""- Treat the source item as the primary account of what hap
 - {UNTRUSTED_INPUT_RULE}
 - Distinguish source facts, community opinions, and external context.
 {EVIDENCE_RULES}
-- Cite only supplied tool result IDs, and only from the block that received those results.
+- Cite only supplied tool result IDs, and only from the block that received those results. Put those IDs ONLY in the JSON `source_refs` array; NEVER include raw IDs such as `tool-1-1` inside the `content` prose.
 - History search results are earlier Horizon summaries, not independent verification. Their dates are digest dates. Use them only for a concrete predecessor, follow-up, or relevant change; sharing a company or broad topic is insufficient. Cite every historical claim to its supplied result ID. Discard all candidates when none helps explain the current item."""
 
 
 def target_language_instruction(language: str) -> str:
     if language.lower() == "zh":
-        return "Simplified Chinese (language tag `zh`)"
+        return (
+            "Simplified Chinese (language tag `zh`). "
+            "Translate proper nouns (countries, regions, people, institutions) accurately using standard Chinese names "
+            "(for example, Haiti -> 海地, never phonetic mistranslations), or keep the original English name when uncertain."
+        )
     return f"language `{language}`"
 
 
@@ -102,7 +106,7 @@ Return valid JSON only:
   }}
 }}
 
-Source references must use exact result IDs such as `tool-1-1`, not request IDs such as `tool-1`. Do not use external information intended for another block."""
+Source references must use exact result IDs such as `tool-1-1`, not request IDs such as `tool-1`. Place result IDs ONLY in `source_refs` and NEVER write `tool-1-1` or similar IDs in `content`. Do not use external information intended for another block."""
 
 
 def artifact_prompt(

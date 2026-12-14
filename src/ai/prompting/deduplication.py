@@ -1,11 +1,23 @@
-"""Prompt constants for topic deduplication."""
+"""Prompt constants and loader for topic deduplication."""
 
-TOPIC_DEDUP_SYSTEM = """You are a news deduplication assistant. Identify groups of news items that cover the exact same real-world event, release, or announcement.
+from pathlib import Path
+
+TOPIC_DEDUP_SYSTEM = """You are a news deduplication assistant. Identify groups of news items that cover the same real-world event, hearing, release, or announcement.
 
 Rules:
-- Group items ONLY if they report on the identical event (same product release, same incident, same announcement)
-- Items about the same product but different events are NOT duplicates ("Gemma 4 released" vs "Gemma 4 jailbroken")
-- Err on the side of keeping items separate when unsure"""
+- Group items whenever they report on the same underlying event, even if different outlets focus on different angles, highlights/takeaways, quotes, or immediate reactions (for example, multiple articles covering the same congressional hearing, product launch, central bank rate decision, or breaking incident MUST be grouped together).
+- Items about the same company or product but clearly separate independent events are NOT duplicates ("Gemma 4 released" vs "Gemma 4 jailbroken").
+- When two items clearly describe the same event from different headlines or outlets, prefer merging them into one group and keeping the highest-scored / most comprehensive item as the primary."""
+
+
+def load_topic_dedup_system(profiles_dir: str | Path = "profiles") -> str:
+    """加载外置的去重策略 Prompt（profiles/dedup.md），缺失或为空时回退内置规则。"""
+    custom_path = Path(profiles_dir) / "dedup.md"
+    if custom_path.is_file():
+        content = custom_path.read_text(encoding="utf-8").strip()
+        if content:
+            return content
+    return TOPIC_DEDUP_SYSTEM
 
 TOPIC_DEDUP_USER = """The following news items have already been sorted by importance score (descending). Identify which items are duplicates of each other.
 

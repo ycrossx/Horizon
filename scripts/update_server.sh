@@ -41,9 +41,17 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_DIR"
 
 echo "==> [1/4] 检查工作区与拉取分支: origin/${BRANCH}"
-if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
-  echo "[ERROR] 检测到未提交的源码改动，请先处理（git status / git stash）后再更新。" >&2
-  exit 1
+STASHED_PROFILES=0
+DIRTY_FILES="$(git status --porcelain --untracked-files=no)"
+if [[ -n "$DIRTY_FILES" ]]; then
+  NON_PROFILE_DIRTY="$(echo "$DIRTY_FILES" | grep -vE '^[[:space:]]*[MADRCU]+[[:space:]]+profiles/' || true)"
+  if [[ -n "$NON_PROFILE_DIRTY" ]]; then
+    echo "[ERROR] 检测到未提交的源码改动，请先处理（git status / git stash）后再更新。" >&2
+    exit 1
+  fi
+  echo "[INFO] 检测到网页端自定义修改了 profiles/，更新期间将临时暂存并在更新后自动恢复。"
+  git stash push -m "horizon-web-profiles-auto" -- profiles/ >/dev/null
+  STASHED_PROFILES=1
 fi
 
 git fetch origin "$BRANCH"
@@ -52,6 +60,10 @@ if [[ "$CURRENT_BRANCH" != "$BRANCH" ]]; then
   git checkout -B "$BRANCH" "origin/${BRANCH}"
 else
   git pull --ff-only origin "$BRANCH"
+fi
+
+if [[ "$STASHED_PROFILES" -eq 1 ]]; then
+  git stash pop >/dev/null || echo "[WARN] 恢复自定义 profiles/ 时存在冲突，请执行 git status 检查。" >&2
 fi
 
 echo "==> [2/4] 检查 .env 配置"

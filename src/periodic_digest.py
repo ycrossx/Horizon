@@ -33,6 +33,33 @@ _MONTHLY_MD_RE = re.compile(r"^monthly-(\d{4}-\d{2})-([A-Za-z0-9_-]+)\.md$")
 _MAX_TOTAL_INPUT_CHARS = 28000
 _MAX_SINGLE_DOC_CHARS = 4800
 
+DEFAULT_WEEKLY_SYSTEM_PROMPT_ZH = (
+    "你是资深科技、财经与地缘政治情报主编，负责将一周的每日精选简报二次蒸馏为高密度周报。\n"
+    "严格要求：\n"
+    "1. 严禁把日报内容机械拼接！必须合并跨多天的同一事件，呈现其完整演进脉络；\n"
+    "2. 主动淘汰只火了一天、后续无影响的一次性快讯噪音；\n"
+    "3. 保留关键事实、数字与原始链接（如有）；\n"
+    "4. 输出规范的 Markdown，结构固定为：\n"
+    "   - `# Horizon 周报：{period_id}（{start} ~ {end}）`\n"
+    "   - `## 本周核心主线（Top 5-8）`（每条含：主线标题、演进脉络、核心影响）\n"
+    "   - `## 分板块周度精华`（科技 / 财经 / 政经 / 深度博客，仅保留有实质变化的板块）\n"
+    "   - `## 周末值得精读的深度内容与项目`（3-5 条，附原链接与推荐理由）"
+)
+
+DEFAULT_MONTHLY_SYSTEM_PROMPT_ZH = (
+    "你是资深科技、财经与宏观趋势主编，负责将本月的周报/日报二次蒸馏为战略级月度复盘。\n"
+    "严格要求：\n"
+    "1. 绝不罗列细碎新闻！聚焦跨越整月的宏观主线演变、重大发布与里程碑；\n"
+    "2. 区分真正改变格局的「信号」与已经退潮的「短期噪音」；\n"
+    "3. 保留关键事实、里程碑日期与参考链接；\n"
+    "4. 输出规范的 Markdown，结构固定为：\n"
+    "   - `# Horizon 月报：{period_id}（{start} ~ {end}）`\n"
+    "   - `## 本月格局演变与核心主线（Top 5）`\n"
+    "   - `## 重大发布与关键里程碑`\n"
+    "   - `## 信号与噪音复盘`\n"
+    "   - `## 下月重点观察清单`"
+)
+
 
 def resolve_period_id(period: PeriodType, ref_date: Optional[date] = None) -> Tuple[str, date, date]:
     """根据参考日期计算周期标识与起止日期（含两端）。
@@ -169,23 +196,31 @@ def _build_prompts(
     end_date: str,
     source_docs: List[Tuple[str, str]],
     language: str,
+    *,
+    data_dir: Optional[Path] = None,
 ) -> Tuple[str, str]:
-    """构造强约束的二次蒸馏 System / User Prompt（杜绝简单拼接）。"""
+    """构造强约束的二次蒸馏 System / User Prompt（支持 data/prompts/{period}.md 覆盖）。"""
     is_zh = language.casefold().startswith("zh")
-    if period == "weekly":
+    custom_system = ""
+    if data_dir is not None:
+        custom_file = Path(data_dir) / "prompts" / f"{period}.md"
+        if custom_file.is_file():
+            try:
+                custom_system = custom_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                custom_system = ""
+
+    if custom_system:
+        system = (
+            custom_system.replace("{period_id}", period_id)
+            .replace("{start}", start_date)
+            .replace("{end}", end_date)
+        )
+    elif period == "weekly":
         if is_zh:
-            system = (
-                "你是资深科技、财经与地缘政治情报主编，负责将一周的每日精选简报二次蒸馏为高密度周报。\n"
-                "严格要求：\n"
-                "1. 严禁把日报内容机械拼接！必须合并跨多天的同一事件，呈现其完整演进脉络；\n"
-                "2. 主动淘汰只火了一天、后续无影响的一次性快讯噪音；\n"
-                "3. 保留关键事实、数字与原始链接（如有）；\n"
-                "4. 输出规范的 Markdown，结构固定为：\n"
-                "   - `# Horizon 周报：{period_id}（{start} ~ {end}）`\n"
-                "   - `## 本周核心主线（Top 5-8）`（每条含：主线标题、演进脉络、核心影响）\n"
-                "   - `## 分板块周度精华`（科技 / 财经 / 政经 / 深度博客，仅保留有实质变化的板块）\n"
-                "   - `## 周末值得精读的深度内容与项目`（3-5 条，附原链接与推荐理由）"
-            ).format(period_id=period_id, start=start_date, end=end_date)
+            system = DEFAULT_WEEKLY_SYSTEM_PROMPT_ZH.format(
+                period_id=period_id, start=start_date, end=end_date
+            )
         else:
             system = (
                 "You are a senior intelligence editor distilling a week of daily digests into a high-signal Weekly Review.\n"
@@ -196,19 +231,9 @@ def _build_prompts(
             )
     else:
         if is_zh:
-            system = (
-                "你是资深科技、财经与宏观趋势主编，负责将本月的周报/日报二次蒸馏为战略级月度复盘。\n"
-                "严格要求：\n"
-                "1. 绝不罗列细碎新闻！聚焦跨越整月的宏观主线演变、重大发布与里程碑；\n"
-                "2. 区分真正改变格局的「信号」与已经退潮的「短期噪音」；\n"
-                "3. 保留关键事实、里程碑日期与参考链接；\n"
-                "4. 输出规范的 Markdown，结构固定为：\n"
-                "   - `# Horizon 月报：{period_id}（{start} ~ {end}）`\n"
-                "   - `## 本月格局演变与核心主线（Top 5）`\n"
-                "   - `## 重大发布与关键里程碑`\n"
-                "   - `## 信号与噪音复盘`\n"
-                "   - `## 下月重点观察清单`"
-            ).format(period_id=period_id, start=start_date, end=end_date)
+            system = DEFAULT_MONTHLY_SYSTEM_PROMPT_ZH.format(
+                period_id=period_id, start=start_date, end=end_date
+            )
         else:
             system = (
                 "You are a senior macro and technology editor distilling a month of digests into a Monthly Review.\n"
@@ -382,6 +407,7 @@ async def generate_periodic_digest(
         collected["end_date"],
         source_docs,
         eff_lang,
+        data_dir=data_dir,
     )
 
     client = ai_client or create_ai_client(cfg.ai)

@@ -32,6 +32,10 @@ DEFAULT_TRACKER_CONFIG: Dict[str, Any] = {
             }
         ],
     },
+    "product_hunt": {
+        "top_n": 20,
+        "feed_url": "https://www.producthunt.com/feed",
+    },
 }
 
 
@@ -45,7 +49,7 @@ def get_tracker_config_path(data_dir: Path) -> Path:
 
 def get_snapshot_path(data_dir: Path, tracker_name: str) -> Path:
     safe_name = tracker_name.strip().lower().replace("_", "-")
-    if safe_name not in {"github", "starter-story"}:
+    if safe_name not in {"github", "starter-story", "product-hunt"}:
         raise ValueError(f"不支持的追踪器名称：{tracker_name}")
     return get_trackers_dir(data_dir) / f"{safe_name}-top.json"
 
@@ -67,6 +71,8 @@ def load_tracker_config(data_dir: Path) -> Dict[str, Any]:
         cfg["github"].update(loaded["github"])
     if isinstance(loaded.get("starter_story"), dict):
         cfg["starter_story"].update(loaded["starter_story"])
+    if isinstance(loaded.get("product_hunt"), dict):
+        cfg["product_hunt"].update(loaded["product_hunt"])
     return cfg
 
 
@@ -118,6 +124,19 @@ def save_tracker_config(data_dir: Path, patch: Dict[str, Any]) -> Dict[str, Any]
                 )
             if cleaned_feeds:
                 cfg["starter_story"]["feeds"] = cleaned_feeds
+
+    if isinstance(patch.get("product_hunt"), dict):
+        ph = patch["product_hunt"]
+        if "top_n" in ph:
+            top_n = int(ph["top_n"])
+            if not (1 <= top_n <= 100):
+                raise ValueError("Product Hunt Top N 必须在 1 到 100 之间")
+            cfg["product_hunt"]["top_n"] = top_n
+        if "feed_url" in ph and str(ph["feed_url"]).strip():
+            f_url = str(ph["feed_url"]).strip()
+            if not f_url.startswith(("http://", "https://")):
+                raise ValueError(f"Product Hunt RSS 地址必须以 http:// 或 https:// 开头：{f_url}")
+            cfg["product_hunt"]["feed_url"] = f_url
 
     path = get_tracker_config_path(data_dir)
     path.parent.mkdir(parents=True, exist_ok=True)

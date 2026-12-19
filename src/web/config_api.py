@@ -33,6 +33,7 @@ MANAGED_ENV_SPECS: List[Dict[str, str]] = [
     {"key": "AZURE_OPENAI_ENDPOINT", "label": "Azure OpenAI Endpoint", "group": "ai"},
     {"key": "LITELLM_API_KEY", "label": "LiteLLM API Key", "group": "ai"},
     {"key": "GITHUB_TOKEN", "label": "GitHub Token（提升 API 限额）", "group": "scraper"},
+    {"key": "PRODUCTHUNT_TOKEN", "label": "Product Hunt Token（可选，获取精准点赞数）", "group": "scraper"},
     {"key": "HORIZON_WEBHOOK_URL", "label": "Webhook 推送地址", "group": "notify"},
     {"key": "APIFY_TOKEN", "label": "Apify Token（Twitter）", "group": "scraper"},
     {"key": "FIRECRAWL_API_KEY", "label": "Firecrawl API Key", "group": "extractor"},

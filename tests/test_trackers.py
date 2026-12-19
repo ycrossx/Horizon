@@ -11,6 +11,10 @@ from src.trackers.github_top import (
     parse_github_trending_html,
     run_github_tracker,
 )
+from src.trackers.product_hunt import (
+    parse_product_hunt_rss,
+    run_product_hunt_tracker,
+)
 from src.trackers.starter_story import (
     discover_youtube_rss_url,
     parse_rss_entries,
@@ -222,3 +226,94 @@ def test_tracker_config_validation_and_persistence(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         save_tracker_config(tmp_path, {"github": {"top_n": 0}})
+
+
+SAMPLE_PH_ATOM = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Product Hunt</title>
+  <entry>
+    <id>tag:www.producthunt.com,2005:Post/1001</id>
+    <title>PromptDeck</title>
+    <link rel="alternate" href="https://www.producthunt.com/posts/promptdeck"/>
+    <author><name>Alice</name></author>
+    <published>2026-12-19T06:00:00Z</published>
+    <content type="html">&lt;p&gt;Organize and version-control your team prompts.&lt;/p&gt;&lt;p&gt;&lt;a href="https://www.producthunt.com/posts/promptdeck"&gt;Discussion&lt;/a&gt; | &lt;a href="https://promptdeck.io"&gt;Link&lt;/a&gt;&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <id>tag:www.producthunt.com,2005:Post/1002</id>
+    <title>TinySQL</title>
+    <link rel="alternate" href="https://www.producthunt.com/posts/tinysql"/>
+    <author><name>Bob</name></author>
+    <published>2026-12-19T05:00:00Z</published>
+    <summary>Zero-setup embedded analytics database.</summary>
+  </entry>
+</feed>
+"""
+
+
+def test_product_hunt_rss_and_graphql_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    parsed = parse_product_hunt_rss(SAMPLE_PH_ATOM, top_n=10)
+    assert len(parsed) == 2
+    assert parsed[0]["title"] == "PromptDeck"
+    assert "Discussion" not in parsed[0]["description"]
+    assert "version-control" in parsed[0]["description"]
+
+    # 1. 无 Token 时走公开 RSS
+    monkeypatch.delenv("PRODUCTHUNT_TOKEN", raising=False)
+
+    def rss_handler(request: httpx.Request) -> httpx.Response:
+        if "producthunt.com/feed" in str(request.url):
+            return httpx.Response(200, text=SAMPLE_PH_ATOM)
+        return httpx.Response(404)
+
+    async def _run_rss():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(rss_handler)) as client:
+            return await run_product_hunt_tracker(tmp_path, top_n=2, http_client=client)
+
+    snap_rss = asyncio.run(_run_rss())
+    assert snap_rss["item_count"] == 2
+    assert snap_rss["params"]["mode"] == "rss"
+    assert load_snapshot(tmp_path, "product-hunt") is not None
+
+    # 2. 配置 Token 时走 GraphQL 拿到精准点赞数与官网链接
+    monkeypatch.setenv("PRODUCTHUNT_TOKEN", "ph-test-token")
+
+    def gql_handler(request: httpx.Request) -> httpx.Response:
+        if "api.producthunt.com/v2/api/graphql" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "posts": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": "1001",
+                                        "name": "PromptDeck",
+                                        "tagline": "Organize team prompts",
+                                        "description": "Full prompt workflow for engineering teams.",
+                                        "url": "https://www.producthunt.com/posts/promptdeck",
+                                        "website": "https://promptdeck.io",
+                                        "votesCount": 512,
+                                        "commentsCount": 42,
+                                        "createdAt": "2026-12-19T06:00:00Z",
+                                        "topics": {"edges": [{"node": {"name": "AI"}}, {"node": {"name": "Developer Tools"}}]},
+                                        "makers": [{"name": "Alice"}],
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    async def _run_gql():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(gql_handler)) as client:
+            return await run_product_hunt_tracker(tmp_path, top_n=5, http_client=client)
+
+    snap_gql = asyncio.run(_run_gql())
+    assert snap_gql["params"]["mode"] == "graphql"
+    assert snap_gql["items"][0]["metrics"]["votes"] == 512
+    assert snap_gql["items"][0]["homepage"] == "https://promptdeck.io"
+    assert snap_gql["items"][0]["tags"] == ["AI", "Developer Tools"]

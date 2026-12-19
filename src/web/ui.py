@@ -409,6 +409,62 @@ def render_console_html() -> str:
     margin-bottom: 8px;
     gap: 10px;
   }
+  .prompt-layout {
+    display: grid;
+    grid-template-columns: 280px 1fr;
+    gap: 16px;
+    align-items: start;
+  }
+  @media (max-width: 820px) {
+    .prompt-layout { grid-template-columns: 1fr; }
+  }
+  .prompt-nav {
+    max-height: 70vh;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface-2);
+    padding: 10px;
+  }
+  .prompt-group-title {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--muted);
+    margin: 10px 6px 5px;
+    text-transform: uppercase;
+  }
+  .prompt-nav-item {
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text);
+    padding: 7px 9px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-size: 13px;
+    margin-bottom: 3px;
+  }
+  .prompt-nav-item:hover { background: var(--surface); }
+  .prompt-nav-item.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-color: rgba(79, 140, 255, 0.35);
+    font-weight: 600;
+  }
+  .prompt-editor {
+    width: 100%;
+    min-height: 60vh;
+    padding: 14px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Courier New", monospace;
+    font-size: 13px;
+    line-height: 1.65;
+    resize: vertical;
+  }
 </style>
 </head>
 <body>
@@ -417,8 +473,10 @@ def render_console_html() -> str:
     <nav class="tabs">
       <button class="tab-btn active" data-tab="archives">日报归档</button>
       <button class="tab-btn" data-tab="github">GitHub Top N</button>
+      <button class="tab-btn" data-tab="product-hunt">Product Hunt Top N</button>
       <button class="tab-btn" data-tab="starter-story">Starter Story Top N</button>
       <button class="tab-btn" data-tab="health">失效源诊断</button>
+      <button class="tab-btn" data-tab="prompts">Prompt 管理</button>
       <button class="tab-btn" data-tab="settings">系统设置</button>
     </nav>
     <div class="actions">
@@ -485,6 +543,22 @@ def render_console_html() -> str:
       </div>
     </section>
 
+    <!-- Tab 2.5: Product Hunt Top N -->
+    <section id="panel-product-hunt" class="panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Product Hunt Top N 独立追踪（无 LLM 总结）</h2>
+            <div id="product-hunt-meta" class="muted">加载中...</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button class="btn btn-primary" id="product-hunt-scan-btn" onclick="scanTracker('product-hunt')">立即扫描 Product Hunt</button>
+          </div>
+        </div>
+        <div id="product-hunt-list" class="muted">加载中...</div>
+      </div>
+    </section>
+
     <!-- Tab 3: Starter Story Top N -->
     <section id="panel-starter-story" class="panel">
       <div class="card">
@@ -517,6 +591,32 @@ def render_console_html() -> str:
           <span class="muted">按当前连续失败次数降序排列，可直接一键禁用失效源</span>
         </div>
         <div id="health-ranking" class="muted">加载中...</div>
+      </div>
+    </section>
+
+    <!-- Tab 4.5: Prompt 在线管理 -->
+    <section id="panel-prompts" class="panel">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Prompt 在线编辑器</h2>
+            <div class="muted">直接修改各板块的分类/评分/富化规则、全局去重及周报/月报 Prompt，保存前自动备份旧版，下次扫描立即生效</div>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-sm" id="prompt-restore-btn" onclick="restoreCurrentPrompt()" disabled>恢复上一版本</button>
+            <button class="btn btn-primary btn-sm" id="prompt-save-btn" onclick="saveCurrentPrompt()" disabled>保存 Prompt (Ctrl+S)</button>
+          </div>
+        </div>
+        <div class="prompt-layout">
+          <div id="prompt-nav" class="prompt-nav muted">加载中...</div>
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+              <strong id="prompt-current-id" class="muted">请从左侧选择一个 Prompt</strong>
+              <span id="prompt-char-count" class="muted" style="font-size:12px;"></span>
+            </div>
+            <textarea id="prompt-editor" class="prompt-editor" placeholder="选择左侧任意 Prompt 开始编辑..." disabled></textarea>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -608,8 +708,10 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
     document.getElementById('panel-' + tab).classList.add('active');
     if (tab === 'archives') loadArchives();
     if (tab === 'github') loadTracker('github');
+    if (tab === 'product-hunt') loadTracker('product-hunt');
     if (tab === 'starter-story') loadTracker('starter-story');
     if (tab === 'health') loadHealth();
+    if (tab === 'prompts') loadPromptsList();
     if (tab === 'settings') { loadConfig(); pollDailyScanStatus(); }
   };
 });
@@ -715,8 +817,11 @@ async function loadArchives() {
     let html = '<table><thead><tr><th>日期</th><th>在线浏览</th><th>单文件下载</th><th>整期打包</th></tr></thead><tbody>';
     for (const issue of data.issues) {
       const views = [];
+      for (const f of issue.md_files) {
+        views.push(`<button class="btn btn-sm btn-primary" onclick="openMdPreview('${esc(f)}')">完整总结(在线看)</button>`);
+      }
       for (const f of issue.html_files) {
-        views.push(`<button class="btn btn-sm" onclick="openPreview('${esc(f)}')">${esc(f)}</button>`);
+        views.push(`<button class="btn btn-sm" onclick="openPreview('${esc(f)}')">交互卡片版</button>`);
       }
       if (issue.raw_html) {
         views.push(`<button class="btn btn-sm" onclick="openPreview('${esc(issue.raw_html)}')">全量原始池</button>`);
@@ -751,6 +856,13 @@ async function loadArchives() {
 function openPreview(filename) {
   const url = '/archive/' + encodeURIComponent(filename);
   document.getElementById('preview-title').textContent = '预览：' + filename;
+  document.getElementById('preview-external').href = url;
+  document.getElementById('preview-iframe').src = url;
+  document.getElementById('preview-card').style.display = 'block';
+}
+function openMdPreview(filename) {
+  const url = '/preview/md/' + encodeURIComponent(filename);
+  document.getElementById('preview-title').textContent = '完整 AI 总结：' + filename;
   document.getElementById('preview-external').href = url;
   document.getElementById('preview-iframe').src = url;
   document.getElementById('preview-card').style.display = 'block';
@@ -814,11 +926,19 @@ function renderTrackerSnapshot(name, cfg, snap) {
           m.created_at ? `创建: ${String(m.created_at).slice(0, 7)}` : '',
           it.updated_at ? `更新: ${String(it.updated_at).slice(0, 10)}` : ''
         ].filter(Boolean)
+      : name === 'product-hunt'
+      ? [
+          m.votes != null ? `▲ ${m.votes.toLocaleString()} Upvotes` : '',
+          m.comments != null ? `💬 ${m.comments}` : '',
+          it.author ? `Maker: ${it.author}` : '',
+          it.source_label || '',
+          it.published_at ? String(it.published_at).slice(0, 16).replace('T', ' ') : ''
+        ].filter(Boolean)
       : [
           it.source_label || '',
           it.published_at ? String(it.published_at).slice(0, 16).replace('T', ' ') : ''
         ].filter(Boolean);
-    const homepageLink = (name === 'github' && it.homepage)
+    const homepageLink = ((name === 'github' || name === 'product-hunt') && it.homepage)
       ? `<a href="${esc(it.homepage)}" target="_blank" rel="noopener">官网 / Demo ↗</a>`
       : '';
     const highlights = (it.highlights && it.highlights.length)
@@ -952,6 +1072,112 @@ async function toggleSource(key, enabled) {
   }
 }
 
+// 4.5 Prompt 在线管理
+let activePromptId = null;
+
+async function loadPromptsList() {
+  const nav = document.getElementById('prompt-nav');
+  try {
+    const res = await apiFetch('/api/prompts');
+    const items = res.items || [];
+    if (!items.length) {
+      nav.innerHTML = '<div class="muted">未找到可编辑的 Prompt 文件。</div>';
+      return;
+    }
+    const groups = {};
+    for (const it of items) {
+      (groups[it.group] = groups[it.group] || []).push(it);
+    }
+    let html = '';
+    for (const [gName, list] of Object.entries(groups)) {
+      html += `<div class="prompt-group-title">${esc(gName)}</div>`;
+      for (const it of list) {
+        const cls = it.id === activePromptId ? 'prompt-nav-item active' : 'prompt-nav-item';
+        html += `<button class="${cls}" data-pid="${esc(it.id)}" onclick="selectPrompt('${esc(it.id)}')">${esc(it.title)}</button>`;
+      }
+    }
+    nav.innerHTML = html;
+    if (!activePromptId && items.length) {
+      await selectPrompt(items[0].id);
+    }
+  } catch (e) {
+    nav.innerHTML = `<div style="color:var(--danger)">${esc(e.message)}</div>`;
+  }
+}
+
+async function selectPrompt(pid) {
+  activePromptId = pid;
+  document.querySelectorAll('.prompt-nav-item').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.pid === pid);
+  });
+  const editor = document.getElementById('prompt-editor');
+  const titleEl = document.getElementById('prompt-current-id');
+  const saveBtn = document.getElementById('prompt-save-btn');
+  const restoreBtn = document.getElementById('prompt-restore-btn');
+  editor.disabled = true;
+  titleEl.textContent = '加载中: ' + pid;
+  try {
+    const data = await apiFetch('/api/prompts/item?id=' + encodeURIComponent(pid));
+    titleEl.textContent = data.id + (data.is_custom ? '' : '（当前使用内置默认模板）');
+    editor.value = data.content || '';
+    editor.disabled = false;
+    saveBtn.disabled = false;
+    restoreBtn.disabled = !(data.has_backup || (data.has_default && data.is_custom));
+    updatePromptCount();
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
+function updatePromptCount() {
+  const editor = document.getElementById('prompt-editor');
+  document.getElementById('prompt-char-count').textContent = `${editor.value.length} 字符`;
+}
+
+document.getElementById('prompt-editor').addEventListener('input', updatePromptCount);
+document.getElementById('prompt-editor').addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    saveCurrentPrompt();
+  }
+});
+
+async function saveCurrentPrompt() {
+  if (!activePromptId) return;
+  const saveBtn = document.getElementById('prompt-save-btn');
+  saveBtn.disabled = true;
+  try {
+    const content = document.getElementById('prompt-editor').value;
+    await apiFetch('/api/prompts/save', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id: activePromptId, content})
+    });
+    showToast('Prompt 已保存并自动备份旧版');
+    await selectPrompt(activePromptId);
+  } catch (e) {
+    showToast(e.message, true);
+  } finally {
+    saveBtn.disabled = false;
+  }
+}
+
+async function restoreCurrentPrompt() {
+  if (!activePromptId) return;
+  if (!confirm('确定将当前 Prompt 恢复为上一备份版本（或内置默认）吗？')) return;
+  try {
+    await apiFetch('/api/prompts/restore', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id: activePromptId})
+    });
+    showToast('已恢复上一版本');
+    await selectPrompt(activePromptId);
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
 // 5. 可视化配置中心
 async function loadConfig() {
   const el = document.getElementById('settings-body');
@@ -1009,6 +1235,7 @@ async function loadConfig() {
     `).join('');
 
     const gh = cfg.trackers.github || {};
+    const ph = cfg.trackers.product_hunt || {};
     const ss = cfg.trackers.starter_story || {};
 
     el.innerHTML = `
@@ -1040,8 +1267,9 @@ async function loadConfig() {
               </select>
             </div>
           </div>
-          <div class="grid-2">
+          <div class="grid-3">
             <div class="field"><label>GitHub 语言过滤（留空全部）</label><input id="trk-gh-lang" type="text" value="${esc(gh.language || '')}" placeholder="python / rust / ..." /></div>
+            <div class="field"><label>Product Hunt Top N</label><input id="trk-ph-n" type="number" min="1" max="100" value="${esc(ph.top_n || 20)}" /></div>
             <div class="field"><label>Starter Story Top N</label><input id="trk-ss-n" type="number" min="1" max="100" value="${esc(ss.top_n || 15)}" /></div>
           </div>
         </div>
@@ -1126,6 +1354,9 @@ async function saveConfig() {
           top_n: parseInt(document.getElementById('trk-gh-n').value, 10),
           since: document.getElementById('trk-gh-since').value,
           language: document.getElementById('trk-gh-lang').value
+        },
+        product_hunt: {
+          top_n: parseInt(document.getElementById('trk-ph-n').value, 10)
         },
         starter_story: {
           top_n: parseInt(document.getElementById('trk-ss-n').value, 10)

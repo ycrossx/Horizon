@@ -31,8 +31,10 @@ from ..periodic_digest import (
     generate_periodic_digest,
     list_periodic_reports,
     parse_period_id_range,
+    render_periodic_html,
 )
 from ..trackers.github_top import run_github_tracker
+from ..trackers.product_hunt import run_product_hunt_tracker
 from ..trackers.starter_story import run_starter_story_tracker
 from ..trackers.store import (
     load_snapshot,
@@ -46,6 +48,12 @@ from .config_api import (
     load_raw_config,
     toggle_source_by_health_key,
     update_env_secrets,
+)
+from .prompts_api import (
+    list_prompts,
+    read_prompt,
+    restore_prompt_backup,
+    save_prompt,
 )
 from .ui import render_console_html, render_login_html
 
@@ -419,6 +427,27 @@ def create_app(
             return JSONResponse({"error": "归档文件不存在"}, status_code=404)
         return FileResponse(target, media_type="text/html; charset=utf-8")
 
+    async def preview_summary_md(request: Request) -> Response:
+        filename = request.path_params.get("filename", "")
+        target = _resolve_safe_child(d_dir / "summaries", filename)
+        if target is None or target.suffix.lower() != ".md":
+            return JSONResponse({"error": "Markdown 文档不存在"}, status_code=404)
+        md_text = target.read_text(encoding="utf-8")
+        html_doc = render_periodic_html(
+            title=target.name,
+            markdown_text=md_text,
+            period_label=f"完整 AI 总结原文（与微信推送一致）· {target.name}",
+        )
+        # 在顶部增加一键下载与原文切换工具条
+        toolbar = (
+            '<div style="display:flex;gap:10px;align-items:center;justify-content:flex-end;margin-bottom:14px;flex-wrap:wrap;">'
+            f'<a href="/api/download/file?kind=summary&name={target.name}" '
+            'style="padding:5px 12px;border-radius:8px;border:1px solid var(--border);font-size:13px;text-decoration:none;">下载 .md 原文</a>'
+            '</div>'
+        )
+        html_doc = html_doc.replace('<div class="meta-bar">', toolbar + '<div class="meta-bar">', 1)
+        return HTMLResponse(html_doc)
+
     async def api_download_file(request: Request) -> Response:
         kind = request.query_params.get("kind", "")
         name = request.query_params.get("name", "")
@@ -562,19 +591,72 @@ def create_app(
         except Exception as exc:
             return JSONResponse({"error": f"保存失败：{exc}"}, status_code=400)
 
-    # --- 独立追踪器（GitHub Top N / Starter Story Top N）---
+    # --- Prompt 在线管理 ---
+    async def api_list_prompts(_request: Request) -> Response:
+        return JSONResponse(
+            {
+                "items": list_prompts(
+                    data_dir=d_dir, config_path=c_path, project_root=root
+                )
+            }
+        )
+
+    async def api_get_prompt(request: Request) -> Response:
+        pid = request.query_params.get("id", "")
+        try:
+            data = read_prompt(pid, data_dir=d_dir, config_path=c_path, project_root=root)
+            return JSONResponse(data)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except FileNotFoundError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404)
+
+    async def api_save_prompt(request: Request) -> Response:
+        try:
+            body = await request.json()
+            pid = str((body or {}).get("id") or "")
+            content = (body or {}).get("content")
+            data = save_prompt(
+                pid,
+                content,
+                data_dir=d_dir,
+                config_path=c_path,
+                project_root=root,
+            )
+            return JSONResponse({"ok": True, "data": data})
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"error": f"保存 Prompt 失败：{exc}"}, status_code=500)
+
+    async def api_restore_prompt(request: Request) -> Response:
+        try:
+            body = await request.json()
+            pid = str((body or {}).get("id") or "")
+            data = restore_prompt_backup(
+                pid, data_dir=d_dir, config_path=c_path, project_root=root
+            )
+            return JSONResponse({"ok": True, "data": data})
+        except (ValueError, FileNotFoundError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    # --- 独立追踪器（GitHub / Product Hunt / Starter Story Top N）---
     async def api_get_tracker(request: Request) -> Response:
         name = request.path_params.get("name", "").strip().lower()
-        if name not in {"github", "starter-story"}:
+        cfg_key_map = {
+            "github": "github",
+            "starter-story": "starter_story",
+            "product-hunt": "product_hunt",
+        }
+        if name not in cfg_key_map:
             return JSONResponse({"error": f"不支持的追踪器：{name}"}, status_code=404)
-        cfg_key = "github" if name == "github" else "starter_story"
-        cfg = load_tracker_config(d_dir)[cfg_key]
+        cfg = load_tracker_config(d_dir)[cfg_key_map[name]]
         snap = load_snapshot(d_dir, name)
         return JSONResponse({"tracker": name, "config": cfg, "snapshot": snap})
 
     async def api_scan_tracker(request: Request) -> Response:
         name = request.path_params.get("name", "").strip().lower()
-        if name not in {"github", "starter-story"}:
+        if name not in {"github", "starter-story", "product-hunt"}:
             return JSONResponse({"error": f"不支持的追踪器：{name}"}, status_code=404)
 
         proxy = _get_configured_proxy(c_path)
@@ -592,6 +674,12 @@ def create_app(
                     top_n=body.get("top_n"),
                     since=body.get("since"),
                     language=body.get("language"),
+                    proxy=proxy,
+                )
+            elif name == "product-hunt":
+                snap = await run_product_hunt_tracker(
+                    d_dir,
+                    top_n=body.get("top_n"),
                     proxy=proxy,
                 )
             else:
@@ -613,6 +701,7 @@ def create_app(
         Route("/api/auth/logout", api_auth_logout, methods=["POST"]),
         Route("/api/archives", api_archives, methods=["GET"]),
         Route("/archive/{filename:path}", serve_archive_file, methods=["GET"]),
+        Route("/preview/md/{filename:path}", preview_summary_md, methods=["GET"]),
         Route("/api/download/file", api_download_file, methods=["GET"]),
         Route("/api/download/zip/{date:str}", api_download_zip, methods=["GET"]),
         Route("/api/download/period-zip/{period_key:str}", api_download_period_zip, methods=["GET"]),
@@ -621,6 +710,10 @@ def create_app(
         Route("/api/health/toggle-source", api_toggle_source, methods=["POST"]),
         Route("/api/config", api_get_config, methods=["GET"]),
         Route("/api/config", api_save_config, methods=["POST"]),
+        Route("/api/prompts", api_list_prompts, methods=["GET"]),
+        Route("/api/prompts/item", api_get_prompt, methods=["GET"]),
+        Route("/api/prompts/save", api_save_prompt, methods=["POST"]),
+        Route("/api/prompts/restore", api_restore_prompt, methods=["POST"]),
         Route("/api/scan/daily", api_start_daily_scan, methods=["POST"]),
         Route("/api/scan/daily/status", api_daily_scan_status, methods=["GET"]),
         Route("/api/trackers/{name:str}", api_get_tracker, methods=["GET"]),

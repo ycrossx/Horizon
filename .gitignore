@@ -43,6 +43,8 @@ data/summaries/*.md
 data/archive/
 data/health/
 data/trackers/
+data/prompts/
+data/prompt_backups/
 data/subscribers.json
 data/mcp.secrets.json
 data/mcp-secrets.json

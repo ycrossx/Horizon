@@ -124,6 +124,10 @@ def test_archives_browse_download_zip_and_traversal_block(tmp_path: Path) -> Non
 
     # 在线浏览与单文件下载
     assert client.get("/archive/horizon-2026-12-19-zh.html").text == "<html>daily</html>"
+    md_preview = client.get("/preview/md/horizon-2026-12-19-zh.md")
+    assert md_preview.status_code == 200
+    assert "Hello" in md_preview.text
+    assert client.get("/preview/md/../config.json").status_code == 404
     dl = client.get("/api/download/file", params={"kind": "summary", "name": "horizon-2026-12-19-zh.md"})
     assert dl.status_code == 200
     assert "# Daily" in dl.text

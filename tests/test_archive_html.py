@@ -1,6 +1,14 @@
+from datetime import datetime, timezone
 from pathlib import Path
 
-from src.archive_html import build_html_archive
+from src.archive_html import build_html_archive, build_raw_archive_page
+from src.models import (
+    ClassificationResult,
+    ContentAnalysis,
+    ContentItem,
+    ProcessingResult,
+    SourceType,
+)
 
 _SAMPLE_DAY1 = """# Horizon 每日资讯 · 2026-12-03
 
@@ -117,4 +125,65 @@ def test_archive_html_parses_blocks_and_folds_secondary_items(tmp_path: Path):
     # 抽屉数据应完整保留背景与影响块
     assert "这是第 1 条背景信息。" in page_html
     assert "这是第 1 条影响分析。" in page_html
+
+
+def test_build_raw_archive_page_tiers_and_links_with_summary(tmp_path: Path):
+    summaries_dir = tmp_path / "summaries"
+    archive_dir = tmp_path / "archive"
+    summaries_dir.mkdir()
+    (summaries_dir / "horizon-2026-12-03-zh.md").write_text(_SAMPLE_DAY1, encoding="utf-8")
+
+    def _mk(item_id: str, title: str, score: float | None, summary: str = "") -> ContentItem:
+        analysis = (
+            ContentAnalysis(score=score, reason="reason-" + item_id, summary=summary, tags=["t1"])
+            if score is not None
+            else None
+        )
+        return ContentItem(
+            id=item_id,
+            source_type=SourceType.RSS,
+            title=title,
+            url=f"https://example.com/{item_id}",
+            content=f"原始正文-{item_id}",
+            published_at=datetime(2026, 12, 3, 8, 0, tzinfo=timezone.utc),
+            processing=ProcessingResult(
+                classification=ClassificationResult(profile="finance-news", method="source_override"),
+                analysis=analysis,
+            ),
+        )
+
+    items = [
+        _mk("imp", "重要新闻标题", 9.0, "重要新闻完整简评"),
+        _mk("sec", "次重要新闻标题", 7.0, "次重要单行简评"),
+        _mk("min", "不重要新闻标题", 4.5, "不重要简评不应直接平铺在列表"),
+        _mk("dup", "被去重保留的新闻标题", None),
+    ]
+    raw_path = build_raw_archive_page(
+        "2026-12-03",
+        items,
+        selected_ids={"imp"},
+        dedup_removed_ids={"dup"},
+        profile_names={"finance-news": {"zh": "财经新闻"}},
+        archive_dir=archive_dir,
+        summary_html_filename="horizon-2026-12-03-zh.html",
+    )
+    assert raw_path == archive_dir / "raw-2026-12-03.html"
+    raw_html = raw_path.read_text(encoding="utf-8")
+
+    # 三档标题区块完整存在
+    assert "重要资讯（完整展示）" in raw_html
+    assert "次重要资讯（精简展示）" in raw_html
+    assert "不重要及去重保留（仅标题）" in raw_html
+    assert "已入选深度总结" in raw_html
+    assert "去重保留" in raw_html
+    # 重要/次重要/不重要条目都在页面中，且原始正文保留在抽屉 JSON 里
+    assert "重要新闻完整简评" in raw_html
+    assert "次重要单行简评" in raw_html
+    assert "原始正文-dup" in raw_html
+
+    # 重新构建日报归档后，日报页和索引页应自动带出 raw-2026-12-03.html 跳转按钮
+    index_path, pages = build_html_archive(summaries_dir, archive_dir)
+    assert 'href="raw-2026-12-03.html"' in pages[0].read_text(encoding="utf-8")
+    assert 'href="raw-2026-12-03.html"' in index_path.read_text(encoding="utf-8")
+
 

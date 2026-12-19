@@ -35,6 +35,7 @@ RUN useradd --create-home --uid 10001 horizon \
 
 # Create volume mount points
 VOLUME ["/app/data"]
+EXPOSE 8080
 
 # Set environment variables
 ENV PYTHONUNBUFFERED=1

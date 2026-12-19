@@ -14,3 +14,18 @@ services:
     # Run daily at 8:00 AM UTC (adjust as needed)
     # For one-time run, use: docker compose run --rm horizon
     command: ["--hours", "24"]
+
+  horizon-web:
+    build:
+      context: .
+    container_name: horizon-web
+    entrypoint: ["uv", "run", "horizon-web"]
+    command: ["--host", "0.0.0.0", "--port", "8080"]
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/app/data
+      - ./.env:/app/.env
+    environment:
+      - TZ=UTC
+    restart: unless-stopped

@@ -11,8 +11,9 @@ from typing import Dict, List, Literal, Optional
 import httpx
 from rich.console import Console
 
-from .archive_html import build_html_archive
+from .archive_html import build_html_archive, build_raw_archive_page
 from .console_icons import get_icons
+from .health import record_fetch_report
 from .models import Config, ContentItem
 from .storage.manager import StorageManager, safe_output_path
 from .services.email import EmailManager
@@ -268,7 +269,12 @@ class HorizonOrchestrator:
             pre_counts = pre_classify_items(merged_items, self.profiles)
 
             # 3.6 Local title similarity deduplication before AI analysis
+            pre_dedup_snapshot = list(merged_items)
             merged_items, title_dedup_removed = pre_dedup_by_title(merged_items)
+            kept_after_title_dedup = {it.id for it in merged_items}
+            pre_dedup_removed_items = [
+                it for it in pre_dedup_snapshot if it.id not in kept_after_title_dedup
+            ]
             if title_dedup_removed:
                 pre_counts = pre_classify_items(merged_items, self.profiles)
                 self.console.print(
@@ -315,6 +321,40 @@ class HorizonOrchestrator:
 
             # 7. Generate and save daily summaries for each configured language
             today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+            # 7.0 Save full raw-items archive page (including deduped & non-selected items)
+            try:
+                selected_ids = {it.id for it in important_items}
+                dedup_removed_ids = {it.id for it in pre_dedup_removed_items}
+                for it in analyzed_items:
+                    if it.id not in selected_ids and self.passes_profile_filter(it):
+                        dedup_removed_ids.add(it.id)
+                primary_lang = self.config.ai.languages[0] if self.config.ai.languages else "zh"
+                thresholds = [
+                    s.threshold
+                    for s in self.config.processing.profile_settings.values()
+                    if s.threshold is not None
+                ]
+                important_threshold = max(thresholds) if thresholds else 8.0
+                raw_archive_path = build_raw_archive_page(
+                    today,
+                    list(analyzed_items) + pre_dedup_removed_items,
+                    selected_ids=selected_ids,
+                    dedup_removed_ids=dedup_removed_ids,
+                    profile_names=self.profiles.names,
+                    archive_dir=self.storage.data_dir / "archive",
+                    summary_html_filename=f"horizon-{today}-{primary_lang}.html",
+                    important_threshold=important_threshold,
+                )
+                self.console.print(
+                    f"{self.icons['document']} Saved full raw-items archive: {raw_archive_path} "
+                    f"({len(analyzed_items) + len(pre_dedup_removed_items)} items)\n"
+                )
+            except Exception as e:
+                self.console.print(
+                    f"[yellow]{self.icons['warning']} Failed to save raw-items archive: {e}[/yellow]\n"
+                )
+
             for lang in self.config.ai.languages:
                 language_items = [
                     item for item in important_items
@@ -538,6 +578,10 @@ class HorizonOrchestrator:
             # Fetch all concurrently
             outcomes = await asyncio.gather(*tasks)
             self.last_fetch_report = FetchReport(outcomes=list(outcomes))
+            try:
+                record_fetch_report(self.storage.data_dir, self.last_fetch_report)
+            except Exception:
+                pass
 
             # Flatten successful and empty outcomes; failures remain in the report.
             all_items: List[ContentItem] = []

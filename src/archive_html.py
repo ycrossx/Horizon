@@ -19,11 +19,12 @@ import html
 import json
 from pathlib import Path
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import markdown
 
 from ._file_utils import _atomic_write_text
+from .models import ContentItem
 from .storage.manager import safe_output_path
 
 _FILENAME_RE = re.compile(r"^horizon-(\d{4}-\d{2}-\d{2})-([a-zA-Z0-9_-]+)\.md$")
@@ -73,6 +74,7 @@ class ArchiveIssue:
     sections: List[Tuple[str, int]]
     entries: List[ArchiveEntry]
     body_html: str
+    raw_html_filename: Optional[str] = None
 
 
 def _safe_json_for_script(obj: object) -> str:
@@ -844,8 +846,14 @@ _THEME_SCRIPT = """
 """
 
 
-def _render_compact_row(entry: ArchiveEntry, idx: int, *, extra_class: str = "") -> str:
-    """渲染单条高密度紧凑行。"""
+def _render_compact_row(
+    entry: ArchiveEntry,
+    idx: int,
+    *,
+    extra_class: str = "",
+    detail_level: str = "medium",
+) -> str:
+    """渲染单条行：按重要(full) / 次重要(medium) / 不重要(title_only)递进控制详略。"""
     tier = _score_tier(entry.score_num)
     score_text = html.escape(entry.score) if entry.score else "—"
     source_short = ""
@@ -858,14 +866,26 @@ def _render_compact_row(entry: ArchiveEntry, idx: int, *, extra_class: str = "")
         if entry.url
         else ""
     )
-    snippet_html = (
-        f'<div class="item-snippet">{html.escape(entry.snippet)}</div>'
-        if entry.snippet
-        else ""
-    )
+    snippet_html = ""
+    if detail_level == "full" and entry.summary:
+        snippet_html = (
+            f'<div class="item-snippet" style="white-space:normal;display:-webkit-box;'
+            f'-webkit-line-clamp:3;-webkit-box-orient:vertical;">{html.escape(entry.summary)}</div>'
+        )
+    elif detail_level == "medium" and entry.snippet:
+        snippet_html = f'<div class="item-snippet">{html.escape(entry.snippet)}</div>'
+    # detail_level == "title_only" 时不渲染摘要，只保留标题，信息密度最高
+
+    tags_html = ""
+    if detail_level == "full" and entry.tags:
+        tags_html = (
+            '<div class="chips" style="margin-top:4px;">'
+            + "".join(f'<span class="sec-tag">{html.escape(t)}</span>' for t in entry.tags[:4])
+            + "</div>"
+        )
     source_html = (
         f'<span class="item-source">{html.escape(source_short)}</span>'
-        if source_short
+        if source_short and detail_level != "title_only"
         else ""
     )
     cls = f"item-row {extra_class}".strip()
@@ -879,6 +899,7 @@ def _render_compact_row(entry: ArchiveEntry, idx: int, *, extra_class: str = "")
         f"{source_html}"
         f"</div>"
         f"{snippet_html}"
+        f"{tags_html}"
         f"</div>"
         f"{ext_link}"
         f"</div>"
@@ -901,6 +922,10 @@ def _render_issue_page(
     if next_issue is not None:
         nav_links.append(
             f'<a class="btn" href="{html.escape(next_issue.html_filename)}">下一期 ({html.escape(next_issue.date)}) ›</a>'
+        )
+    if issue.raw_html_filename:
+        nav_links.append(
+            f'<a class="btn btn-primary" href="{html.escape(issue.raw_html_filename)}">当期全部原始资讯 ↗</a>'
         )
     nav_links.append('<button class="btn" id="viewModeBtn" type="button">完整长文视图</button>')
     nav_links.append('<button class="btn" type="button" onclick="toggleTheme()">切换主题</button>')
@@ -969,13 +994,22 @@ def _render_issue_page(
                 secondary_entries.append(entry)
 
         primary_rows = "".join(
-            _render_compact_row(e, entry_index_map[id(e)])
+            _render_compact_row(
+                e,
+                entry_index_map[id(e)],
+                detail_level="full" if e.score_num >= 8.5 else ("medium" if e.score_num >= 7.5 else "title_only"),
+            )
             for e in primary_entries
         )
         secondary_html = ""
         if secondary_entries:
             sec_rows = "".join(
-                _render_compact_row(e, entry_index_map[id(e)], extra_class="secondary-row")
+                _render_compact_row(
+                    e,
+                    entry_index_map[id(e)],
+                    extra_class="secondary-row",
+                    detail_level="title_only",
+                )
                 for e in secondary_entries
             )
             secondary_html = (
@@ -1355,10 +1389,15 @@ def _render_index_page(issues: List[ArchiveIssue]) -> str:
             + "</li>"
             for e in top_entries
         )
+        raw_badge = (
+            f' <a class="chip" href="{html.escape(issue.raw_html_filename)}" style="margin-left:6px;">全部原始资讯 ↗</a>'
+            if issue.raw_html_filename
+            else ""
+        )
         issue_cards.append(
             f"""<div class="issue-card">
   <div class="issue-header">
-    <a class="issue-title" href="{html.escape(issue.html_filename)}">{html.escape(issue.date)} 日报 ({html.escape(issue.lang.upper())})</a>
+    <div><a class="issue-title" href="{html.escape(issue.html_filename)}">{html.escape(issue.date)} 日报 ({html.escape(issue.lang.upper())})</a>{raw_badge}</div>
     <span class="muted">{html.escape(issue.stats_line or f"共 {len(issue.entries)} 条")}</span>
   </div>
   <div class="chips">{sec_chips}</div>
@@ -1488,6 +1527,8 @@ def build_html_archive(
             md_text = md_file.read_text(encoding="utf-8")
             stats_line, overview_lines, sections, entries = _parse_summary_markdown(md_text)
             body_html = _render_markdown_body(md_text)
+            raw_filename = f"raw-{date_str}.html"
+            raw_exists = (archive_path / raw_filename).is_file()
             issues.append(
                 ArchiveIssue(
                     date=date_str,
@@ -1499,6 +1540,7 @@ def build_html_archive(
                     sections=sections,
                     entries=entries,
                     body_html=body_html,
+                    raw_html_filename=raw_filename if raw_exists else None,
                 )
             )
 
@@ -1519,6 +1561,438 @@ def build_html_archive(
     _atomic_write_text(index_path, index_html)
 
     return index_path, generated_pages
+
+
+def build_raw_archive_page(
+    date_str: str,
+    all_items: Sequence[ContentItem],
+    *,
+    selected_ids: Set[str] | None = None,
+    dedup_removed_ids: Set[str] | None = None,
+    profile_names: Optional[Dict[str, Dict[str, str]]] = None,
+    archive_dir: Path | str = Path("data/archive"),
+    summary_html_filename: Optional[str] = None,
+    important_threshold: float = 8.0,
+    secondary_threshold: float = 6.0,
+) -> Path:
+    """生成当期全量原始资讯归档页（raw-YYYY-MM-DD.html）。
+
+    保留所有候选与被去重条目，按「重要 → 次重要 → 不重要」三档详略递进展示：
+    - 重要（入选深度总结或评分 >= important_threshold）：展示完整 AI 简评、标签与来源；
+    - 次重要（评分 >= secondary_threshold）：展示单行精简摘要与来源；
+    - 不重要（低于次重要阈值、未评分或被去重保留）：仅展示标题；
+    点击任意条目均可在右侧抽屉中查看完整原始正文与详情。
+    """
+    archive_path = Path(archive_dir)
+    archive_path.mkdir(parents=True, exist_ok=True)
+    selected_set = selected_ids or set()
+    dedup_set = dedup_removed_ids or set()
+    names_map = profile_names or {}
+
+    def _resolve_profile(it: ContentItem) -> str:
+        if it.processing and it.processing.classification:
+            return it.processing.classification.profile
+        if isinstance(it.profile, str) and it.profile.strip() and it.profile.strip() != "auto":
+            return it.profile.strip()
+        return "unclassified"
+
+    def _display_section(pid: str) -> str:
+        localized = names_map.get(pid, {})
+        return localized.get("zh") or localized.get("default") or pid
+
+    def _item_score(it: ContentItem) -> Optional[float]:
+        if it.processing and it.processing.analysis and it.processing.analysis.score is not None:
+            return float(it.processing.analysis.score)
+        return None
+
+    # 分类归档并按分数降序排列
+    records: List[Dict[str, object]] = []
+    tier_buckets: Dict[str, List[int]] = {"important": [], "secondary": [], "minor": []}
+    section_counts: Dict[str, int] = {}
+
+    def _sort_key(pair: Tuple[int, ContentItem]) -> Tuple[int, int, float, int]:
+        pos, it = pair
+        is_dedup = it.id in dedup_set
+        is_sel = it.id in selected_set
+        sc = _item_score(it)
+        score_val = sc if sc is not None else -1.0
+        # 顺序：非去重优先 -> 入选深度总结优先 -> 分数高优先 -> 原序
+        return (1 if is_dedup else 0, 0 if is_sel else 1, -score_val, pos)
+
+    sorted_items = [it for _, it in sorted(enumerate(all_items), key=_sort_key)]
+
+    for idx, it in enumerate(sorted_items):
+        pid = _resolve_profile(it)
+        sec_name = _display_section(pid)
+        section_counts[sec_name] = section_counts.get(sec_name, 0) + 1
+
+        sc = _item_score(it)
+        is_selected = it.id in selected_set
+        is_dedup = it.id in dedup_set
+        analysis = it.processing.analysis if it.processing else None
+        summary = (analysis.summary or "").strip() if analysis else ""
+        reason = (analysis.reason or "").strip() if analysis else ""
+        tags = list(analysis.tags) if analysis and analysis.tags else []
+
+        if is_dedup:
+            tier = "minor"
+        elif is_selected or (sc is not None and sc >= important_threshold):
+            tier = "important"
+        elif sc is not None and sc >= secondary_threshold:
+            tier = "secondary"
+        else:
+            tier = "minor"
+
+        source_name = (
+            it.metadata.get("feed_name")
+            or it.metadata.get("subreddit")
+            or it.metadata.get("channel")
+            or it.author
+            or it.source_type.value
+        )
+        time_str = (
+            f"{it.published_at.month}月{it.published_at.day}日 {it.published_at:%H:%M}"
+            if it.published_at
+            else ""
+        )
+        meta_line = " · ".join(p for p in [it.source_type.value, str(source_name), time_str] if p)
+        raw_content = (it.content or "").strip()
+
+        rec = {
+            "idx": idx,
+            "tier": tier,
+            "isSelected": is_selected,
+            "isDedup": is_dedup,
+            "section": sec_name,
+            "title": it.title,
+            "url": str(it.url),
+            "score": f"{sc:.1f}" if sc is not None else "",
+            "scoreTier": _score_tier(sc or 0.0),
+            "summary": summary,
+            "reason": reason,
+            "meta": meta_line,
+            "sourceShort": str(source_name),
+            "tags": tags,
+            "content": raw_content[:6000],
+        }
+        records.append(rec)
+        tier_buckets[tier].append(idx)
+
+    def _render_raw_row(rec: Dict[str, object], level: str) -> str:
+        idx_val = rec["idx"]
+        score_str = str(rec["score"]) if rec["score"] else ("去重" if rec["isDedup"] else "—")
+        score_cls = "score-base" if rec["isDedup"] else f"score-{rec['scoreTier']}"
+        badges = [f'<span class="sec-tag">{html.escape(str(rec["section"]))}</span>']
+        if rec["isSelected"]:
+            badges.append('<span class="sec-tag" style="color:var(--accent);border-color:var(--accent);">已入选深度总结</span>')
+        if rec["isDedup"]:
+            badges.append('<span class="sec-tag">去重保留</span>')
+
+        snippet_html = ""
+        if level == "important" and rec["summary"]:
+            snippet_html = (
+                '<div class="item-snippet" style="white-space:normal;display:-webkit-box;'
+                f'-webkit-line-clamp:3;-webkit-box-orient:vertical;">{html.escape(str(rec["summary"]))}</div>'
+            )
+        elif level == "secondary" and rec["summary"]:
+            snippet_html = f'<div class="item-snippet">{html.escape(str(rec["summary"])[:160])}</div>'
+
+        tags_html = ""
+        if level == "important" and rec["tags"]:
+            tags_html = (
+                '<div class="chips" style="margin-top:4px;">'
+                + "".join(f'<span class="sec-tag">#{html.escape(str(t))}</span>' for t in rec["tags"][:5])  # type: ignore[index]
+                + "</div>"
+            )
+        source_html = (
+            f'<span class="item-source">{html.escape(str(rec["sourceShort"]))}</span>'
+            if level != "minor" and rec["sourceShort"]
+            else ""
+        )
+        ext_link = (
+            f'<a class="item-ext" href="{html.escape(str(rec["url"]))}" target="_blank" rel="noopener noreferrer" '
+            f'title="打开原文" onclick="event.stopPropagation()">↗</a>'
+            if rec["url"]
+            else ""
+        )
+        return (
+            f'<div class="item-row raw-row" data-idx="{idx_val}" data-tier="{level}" '
+            f'data-dedup="{"1" if rec["isDedup"] else "0"}" data-sec="{html.escape(str(rec["section"]))}" '
+            f'role="button" tabindex="0">'
+            f'<span class="score-badge {score_cls}">{html.escape(score_str)}</span>'
+            f'<div class="item-main">'
+            f'<div class="item-title-line">'
+            f'<span class="item-title">{html.escape(str(rec["title"]))}</span>'
+            f'{"".join(badges)}'
+            f"{source_html}"
+            f"</div>"
+            f"{snippet_html}"
+            f"{tags_html}"
+            f"</div>"
+            f"{ext_link}"
+            f"</div>"
+        )
+
+    tier_meta = [
+        ("important", "重要资讯（完整展示）", "已入选深度总结或高分重点"),
+        ("secondary", "次重要资讯（精简展示）", "保留单行摘要，点击抽屉看原始正文"),
+        ("minor", "不重要及去重保留（仅标题）", "极简标题速览，点击任意标题仍可查看原始正文"),
+    ]
+    tier_sections_html: List[str] = []
+    for tier_key, heading, desc in tier_meta:
+        idxs = tier_buckets[tier_key]
+        if not idxs:
+            continue
+        rows_html = "".join(_render_raw_row(records[i], tier_key) for i in idxs)
+        tier_sections_html.append(
+            f"""<section class="sec-card" data-tier-block="{tier_key}">
+      <div class="section-heading">
+        <h2>{html.escape(heading)} <span class="muted" style="font-weight:400;">({len(idxs)})</span></h2>
+        <span class="muted">{html.escape(desc)}</span>
+      </div>
+      <div class="item-list">{rows_html}</div>
+    </section>"""
+        )
+
+    nav_links = ['<a class="btn" href="index.html">← 全部归档</a>']
+    if summary_html_filename:
+        nav_links.append(
+            f'<a class="btn btn-primary" href="{html.escape(summary_html_filename)}">查看当期精选日报</a>'
+        )
+    nav_links.append('<button class="btn" type="button" onclick="toggleTheme()">切换主题</button>')
+
+    sec_chips = ['<span class="chip active" data-sec="__all__">全部板块 (' + str(len(records)) + ')</span>']
+    sec_chips.extend(
+        f'<span class="chip" data-sec="{html.escape(sec)}">{html.escape(sec)} ({cnt})</span>'
+        for sec, cnt in sorted(section_counts.items(), key=lambda x: -x[1])
+    )
+    tier_chips = "".join(
+        [
+            f'<span class="chip active" data-tier="__all__">全部级别 ({len(records)})</span>',
+            f'<span class="chip" data-tier="important">重要 ({len(tier_buckets["important"])})</span>',
+            f'<span class="chip" data-tier="secondary">次重要 ({len(tier_buckets["secondary"])})</span>',
+            f'<span class="chip" data-tier="minor">不重要/去重 ({len(tier_buckets["minor"])})</span>',
+        ]
+    )
+
+    records_json = _safe_json_for_script(records)
+    title_text = f"Horizon 当期全量原始资讯 · {date_str}"
+    stats_text = (
+        f"共保留 {len(records)} 条原始资讯 · "
+        f"重要 {len(tier_buckets['important'])} · "
+        f"次重要 {len(tier_buckets['secondary'])} · "
+        f"不重要/去重 {len(tier_buckets['minor'])}"
+    )
+
+    page_html = f"""<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{html.escape(title_text)}</title>
+  <style>{_SHARED_CSS}</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">Horizon 原始池 · {html.escape(date_str)}</div>
+      <nav class="nav-actions">{"".join(nav_links)}</nav>
+    </div>
+  </header>
+  <main class="container">
+    <section class="card">
+      <div class="header-row">
+        <h1 style="margin:0;font-size:1.32rem;">{html.escape(title_text)}</h1>
+        <div class="muted">{html.escape(stats_text)}</div>
+      </div>
+      <div class="search-row">
+        <input id="rawSearch" class="search-box" type="search" placeholder="在全部原始资讯中搜索关键词（标题、AI简评、原始正文、标签）...">
+      </div>
+      <div class="chips" id="tierChips">{tier_chips}</div>
+      <div class="chips" id="secChips">{"".join(sec_chips)}</div>
+    </section>
+
+    <div id="rawSections">{"".join(tier_sections_html)}</div>
+    <div id="emptyRawTip" class="card muted hidden">当前筛选条件下暂无匹配资讯。</div>
+  </main>
+
+  <div class="drawer-backdrop" id="drawerBackdrop"></div>
+  <aside class="drawer" id="detailDrawer" aria-hidden="true">
+    <div class="drawer-header">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span class="sec-tag" id="drawerSec"></span>
+        <span class="score-badge" id="drawerScore"></span>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <a class="btn btn-primary" id="drawerOriginLink" href="#" target="_blank" rel="noopener noreferrer">打开原文 ↗</a>
+        <button class="btn" id="drawerCloseBtn" type="button" title="关闭 (Esc)">✕</button>
+      </div>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+    <div class="drawer-footer">
+      <button class="btn" id="drawerPrevBtn" type="button">← 上一条</button>
+      <span class="muted" id="drawerPos"></span>
+      <button class="btn" id="drawerNextBtn" type="button">下一条 →</button>
+    </div>
+  </aside>
+
+  <script>{_THEME_SCRIPT}</script>
+  <script>
+  (function() {{
+    const records = {records_json};
+    const searchInput = document.getElementById('rawSearch');
+    const tierChips = Array.from(document.querySelectorAll('#tierChips .chip'));
+    const secChips = Array.from(document.querySelectorAll('#secChips .chip'));
+    const tierBlocks = Array.from(document.querySelectorAll('[data-tier-block]'));
+    const emptyTip = document.getElementById('emptyRawTip');
+
+    const drawer = document.getElementById('detailDrawer');
+    const backdrop = document.getElementById('drawerBackdrop');
+    const drawerSec = document.getElementById('drawerSec');
+    const drawerScore = document.getElementById('drawerScore');
+    const drawerOriginLink = document.getElementById('drawerOriginLink');
+    const drawerBody = document.getElementById('drawerBody');
+    const drawerPos = document.getElementById('drawerPos');
+    const drawerPrevBtn = document.getElementById('drawerPrevBtn');
+    const drawerNextBtn = document.getElementById('drawerNextBtn');
+    const drawerCloseBtn = document.getElementById('drawerCloseBtn');
+
+    let activeTier = '__all__';
+    let activeSec = '__all__';
+    let currentIdx = -1;
+
+    function esc(s) {{
+      return String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }}
+
+    function applyFilters() {{
+      const q = searchInput.value.trim().toLowerCase();
+      const terms = q ? q.split(/\\s+/).filter(Boolean) : [];
+      let totalVisible = 0;
+
+      tierBlocks.forEach(block => {{
+        const blockTier = block.dataset.tierBlock;
+        if (activeTier !== '__all__' && activeTier !== blockTier) {{
+          block.classList.add('hidden');
+          return;
+        }}
+        let blockVis = 0;
+        block.querySelectorAll('.raw-row').forEach(row => {{
+          const r = records[Number(row.dataset.idx)];
+          const secOk = activeSec === '__all__' || r.section === activeSec;
+          let qOk = true;
+          if (terms.length) {{
+            const hay = (r.section + ' ' + r.title + ' ' + r.summary + ' ' + r.reason + ' ' + r.content + ' ' + (r.tags || []).join(' ')).toLowerCase();
+            qOk = terms.every(t => hay.includes(t));
+          }}
+          const vis = secOk && qOk;
+          row.classList.toggle('hidden', !vis);
+          if (vis) blockVis += 1;
+        }});
+        block.classList.toggle('hidden', blockVis === 0);
+        totalVisible += blockVis;
+      }});
+      emptyTip.classList.toggle('hidden', totalVisible > 0);
+    }}
+
+    tierChips.forEach(chip => {{
+      chip.addEventListener('click', () => {{
+        activeTier = chip.dataset.tier || '__all__';
+        tierChips.forEach(c => c.classList.toggle('active', c === chip));
+        applyFilters();
+      }});
+    }});
+
+    secChips.forEach(chip => {{
+      chip.addEventListener('click', () => {{
+        activeSec = chip.dataset.sec || '__all__';
+        secChips.forEach(c => c.classList.toggle('active', c === chip));
+        applyFilters();
+      }});
+    }});
+
+    searchInput.addEventListener('input', applyFilters);
+
+    function openDrawer(idx) {{
+      if (idx < 0 || idx >= records.length) return;
+      currentIdx = idx;
+      const r = records[idx];
+
+      drawerSec.textContent = r.section;
+      drawerScore.textContent = r.score ? ('⭐ ' + r.score + '/10') : (r.isDedup ? '去重保留' : '未评分');
+      drawerScore.className = 'score-badge ' + (r.isDedup ? 'score-base' : ('score-' + (r.scoreTier || 'base')));
+
+      if (r.url) {{
+        drawerOriginLink.href = r.url;
+        drawerOriginLink.classList.remove('hidden');
+      }} else {{
+        drawerOriginLink.classList.add('hidden');
+      }}
+
+      const parts = ['<h2 class="drawer-title">' + esc(r.title) + '</h2>'];
+      if (r.meta) parts.push('<div class="drawer-meta"><span>' + esc(r.meta) + '</span></div>');
+      if (r.summary) {{
+        parts.push('<div class="detail-block"><div class="detail-block-label">AI 简评</div><div>' + esc(r.summary) + '</div></div>');
+      }}
+      if (r.reason) {{
+        parts.push('<div class="detail-block"><div class="detail-block-label">评分依据</div><div>' + esc(r.reason) + '</div></div>');
+      }}
+      if (r.content) {{
+        parts.push('<div class="detail-block"><div class="detail-block-label">原始正文</div><div style="white-space:pre-wrap;word-break:break-word;">' + esc(r.content) + '</div></div>');
+      }}
+      if (r.tags && r.tags.length) {{
+        parts.push('<div class="drawer-tags">' + r.tags.map(t => '<span class="chip">#' + esc(t) + '</span>').join('') + '</div>');
+      }}
+
+      drawerBody.innerHTML = parts.join('');
+      drawerBody.scrollTop = 0;
+      drawerPos.textContent = (idx + 1) + ' / ' + records.length;
+      drawerPrevBtn.disabled = idx <= 0;
+      drawerNextBtn.disabled = idx >= records.length - 1;
+
+      document.querySelectorAll('.raw-row.active-row').forEach(el => el.classList.remove('active-row'));
+      document.querySelectorAll('.raw-row[data-idx="' + idx + '"]').forEach(el => el.classList.add('active-row'));
+
+      drawer.classList.add('open');
+      drawer.setAttribute('aria-hidden', 'false');
+      backdrop.classList.add('open');
+    }}
+
+    function closeDrawer() {{
+      drawer.classList.remove('open');
+      drawer.setAttribute('aria-hidden', 'true');
+      backdrop.classList.remove('open');
+      currentIdx = -1;
+    }}
+
+    document.addEventListener('click', ev => {{
+      const row = ev.target.closest('.raw-row');
+      if (row && row.dataset.idx !== undefined) openDrawer(Number(row.dataset.idx));
+    }});
+    document.addEventListener('keydown', ev => {{
+      if (ev.target && ev.target.tagName === 'INPUT') return;
+      if (currentIdx === -1) return;
+      if (ev.key === 'Escape') closeDrawer();
+      else if (ev.key === 'ArrowDown' || ev.key === 'j') {{ ev.preventDefault(); if (currentIdx + 1 < records.length) openDrawer(currentIdx + 1); }}
+      else if (ev.key === 'ArrowUp' || ev.key === 'k') {{ ev.preventDefault(); if (currentIdx - 1 >= 0) openDrawer(currentIdx - 1); }}
+    }});
+
+    drawerCloseBtn.addEventListener('click', closeDrawer);
+    backdrop.addEventListener('click', closeDrawer);
+    drawerPrevBtn.addEventListener('click', () => {{ if (currentIdx > 0) openDrawer(currentIdx - 1); }});
+    drawerNextBtn.addEventListener('click', () => {{ if (currentIdx + 1 < records.length) openDrawer(currentIdx + 1); }});
+  }})();
+  </script>
+</body>
+</html>
+"""
+    out_path = safe_output_path(archive_path, f"raw-{date_str}.html")
+    _atomic_write_text(out_path, page_html)
+    return out_path
 
 
 def main() -> None:

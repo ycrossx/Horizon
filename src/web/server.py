@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date
+import asyncio
+from datetime import date, datetime, timezone
 import io
+import os
 from pathlib import Path
 import re
 import sys
@@ -267,6 +269,93 @@ def create_app(
             if path.startswith("/api/"):
                 return JSONResponse({"error": "未登录或会话已过期，请先登录"}, status_code=401)
             return RedirectResponse(url="/login", status_code=302)
+
+    # 每日扫描后台任务状态（进程级单实例防并发）
+    scan_state: Dict[str, Any] = {
+        "status": "idle",  # idle | running | success | failed
+        "started_at": None,
+        "finished_at": None,
+        "exit_code": None,
+        "pid": None,
+        "error": None,
+        "log_file": str(d_dir / "logs" / "daily-scan.log"),
+    }
+    scan_lock = asyncio.Lock()
+
+    def _read_log_tail(max_lines: int = 80) -> str:
+        log_path = Path(scan_state["log_file"])
+        if not log_path.is_file():
+            return ""
+        try:
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            return "\n".join(lines[-max_lines:])
+        except OSError:
+            return ""
+
+    async def _run_daily_scan_subprocess() -> None:
+        log_path = Path(scan_state["log_file"])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            sys.executable,
+            "-m",
+            "src.main",
+            "--mode",
+            "api",
+            "--config",
+            str(c_path),
+            "--data-dir",
+            str(d_dir),
+        ]
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        try:
+            with log_path.open("w", encoding="utf-8") as log_fh:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    cwd=str(root),
+                    env=env,
+                    stdout=log_fh,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                scan_state["pid"] = proc.pid
+                rc = await proc.wait()
+            scan_state["exit_code"] = rc
+            scan_state["status"] = "success" if rc == 0 else "failed"
+            scan_state["error"] = None if rc == 0 else f"进程退出码 {rc}"
+        except Exception as exc:
+            scan_state["status"] = "failed"
+            scan_state["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            scan_state["finished_at"] = datetime.now(timezone.utc).isoformat()
+            scan_state["pid"] = None
+
+    async def api_daily_scan_status(_request: Request) -> Response:
+        return JSONResponse(
+            {
+                **scan_state,
+                "log_tail": _read_log_tail(),
+            }
+        )
+
+    async def api_start_daily_scan(_request: Request) -> Response:
+        async with scan_lock:
+            if scan_state["status"] == "running":
+                return JSONResponse(
+                    {"error": "每日扫描正在运行中，请等待本次完成", "state": scan_state},
+                    status_code=409,
+                )
+            scan_state.update(
+                {
+                    "status": "running",
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                    "finished_at": None,
+                    "exit_code": None,
+                    "pid": None,
+                    "error": None,
+                }
+            )
+            asyncio.create_task(_run_daily_scan_subprocess())
+        return JSONResponse({"ok": True, "state": scan_state}, status_code=202)
 
     async def healthz(_request: Request) -> Response:
         return JSONResponse({"status": "ok"})
@@ -532,6 +621,8 @@ def create_app(
         Route("/api/health/toggle-source", api_toggle_source, methods=["POST"]),
         Route("/api/config", api_get_config, methods=["GET"]),
         Route("/api/config", api_save_config, methods=["POST"]),
+        Route("/api/scan/daily", api_start_daily_scan, methods=["POST"]),
+        Route("/api/scan/daily/status", api_daily_scan_status, methods=["GET"]),
         Route("/api/trackers/{name:str}", api_get_tracker, methods=["GET"]),
         Route("/api/trackers/{name:str}/scan", api_scan_tracker, methods=["POST"]),
     ]

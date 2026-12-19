@@ -63,9 +63,11 @@ elif ! grep -Eq '^[[:space:]]*HORIZON_WEB_PASSWORD[[:space:]]*=[[:space:]]*[^[:s
 fi
 
 if [[ "$MODE" == "auto" ]]; then
-  if command -v docker >/dev/null 2>&1 && docker compose ps -q horizon-web >/dev/null 2>&1 && [[ -n "$(docker compose ps -q horizon-web 2>/dev/null)" ]]; then
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user list-unit-files "${SERVICE_NAME}.service" 2>/dev/null | grep -q "${SERVICE_NAME}.service"; then
+    MODE="native"
+  elif command -v docker >/dev/null 2>&1 && docker compose ps -q horizon-web >/dev/null 2>&1 && [[ -n "$(docker compose ps -q horizon-web 2>/dev/null)" ]]; then
     MODE="docker"
-  elif command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files "${SERVICE_NAME}.service" >/dev/null 2>&1 | grep -q "${SERVICE_NAME}.service"; then
+  elif command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files "${SERVICE_NAME}.service" 2>/dev/null | grep -q "${SERVICE_NAME}.service"; then
     MODE="native"
   elif command -v docker >/dev/null 2>&1 && [[ -f "docker-compose.yml" ]]; then
     MODE="docker"
@@ -79,17 +81,23 @@ if [[ "$MODE" == "docker" ]]; then
   docker compose build
   docker compose up -d horizon-web
 elif [[ "$MODE" == "native" ]]; then
-  if command -v uv >/dev/null 2>&1; then
-    uv sync --frozen --no-dev
+  UV_BIN="$(command -v uv || true)"
+  if [[ -z "$UV_BIN" && -x "${HOME}/.local/bin/uv" ]]; then
+    UV_BIN="${HOME}/.local/bin/uv"
+  fi
+  if [[ -n "$UV_BIN" ]]; then
+    "$UV_BIN" sync --frozen --no-dev
   elif [[ -x ".venv/bin/pip" ]]; then
     .venv/bin/pip install -e .
   fi
 
-  if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled "${SERVICE_NAME}" >/dev/null 2>&1; then
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user is-enabled "${SERVICE_NAME}" >/dev/null 2>&1; then
+    systemctl --user restart "${SERVICE_NAME}"
+  elif command -v systemctl >/dev/null 2>&1 && systemctl is-enabled "${SERVICE_NAME}" >/dev/null 2>&1; then
     sudo systemctl restart "${SERVICE_NAME}"
   else
     echo "[INFO] 未检测到已启用的 systemd 服务 ${SERVICE_NAME}，请手动重启:"
-    echo "       uv run horizon-web --host 0.0.0.0 --port ${PORT}"
+    echo "       .venv/bin/horizon-web --host 0.0.0.0 --port ${PORT}"
   fi
 else
   echo "[ERROR] 不支持的模式: ${MODE}（仅支持 auto | docker | native）" >&2

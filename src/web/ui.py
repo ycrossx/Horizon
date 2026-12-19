@@ -525,6 +525,23 @@ def render_console_html() -> str:
       <div class="card">
         <div class="card-header">
           <div>
+            <h2 class="card-title">每日新闻全量扫描</h2>
+            <div id="daily-scan-meta" class="muted">手动触发一次完整日报抓取、AI 评分富化、原始池归档与健康诊断</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span id="daily-scan-badge" class="badge badge-same">空闲</span>
+            <button class="btn btn-primary" id="daily-scan-btn" onclick="startDailyScan()">立即开始每日扫描</button>
+          </div>
+        </div>
+        <details id="daily-scan-log-wrap">
+          <summary class="muted" style="cursor:pointer;font-size:12px;">查看最近扫描日志</summary>
+          <pre id="daily-scan-log" style="margin-top:10px;padding:12px;border-radius:8px;background:var(--surface-2);border:1px solid var(--border);font-size:12px;max-height:280px;overflow:auto;white-space:pre-wrap;">暂无日志</pre>
+        </details>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
             <h2 class="card-title">可视化配置中心</h2>
             <div class="muted">常规参数写入 data/config.json，追踪器参数写入 data/trackers/config.json，API Key 严格隔离写入 .env</div>
           </div>
@@ -593,9 +610,69 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
     if (tab === 'github') loadTracker('github');
     if (tab === 'starter-story') loadTracker('starter-story');
     if (tab === 'health') loadHealth();
-    if (tab === 'settings') loadConfig();
+    if (tab === 'settings') { loadConfig(); pollDailyScanStatus(); }
   };
 });
+
+let dailyScanTimer = null;
+
+async function pollDailyScanStatus() {
+  try {
+    const st = await apiFetch('/api/scan/daily/status');
+    const badge = document.getElementById('daily-scan-badge');
+    const btn = document.getElementById('daily-scan-btn');
+    const meta = document.getElementById('daily-scan-meta');
+    const logEl = document.getElementById('daily-scan-log');
+
+    if (st.status === 'running') {
+      badge.className = 'badge badge-up';
+      badge.textContent = '运行中';
+      btn.disabled = true;
+      btn.textContent = '扫描进行中...';
+      meta.textContent = `开始于 ${st.started_at || '-'}（后台运行，可自由切换页面）`;
+      document.getElementById('daily-scan-log-wrap').open = true;
+      clearTimeout(dailyScanTimer);
+      dailyScanTimer = setTimeout(pollDailyScanStatus, 3000);
+    } else if (st.status === 'success') {
+      badge.className = 'badge badge-new';
+      badge.textContent = '上次成功';
+      btn.disabled = false;
+      btn.textContent = '立即开始每日扫描';
+      meta.textContent = `最近完成于 ${st.finished_at || '-'}（可前往「日报归档」查看结果）`;
+    } else if (st.status === 'failed') {
+      badge.className = 'badge badge-fail';
+      badge.textContent = '上次失败';
+      btn.disabled = false;
+      btn.textContent = '重新开始每日扫描';
+      meta.textContent = `失败原因：${st.error || '请展开日志查看'}`;
+    } else {
+      badge.className = 'badge badge-same';
+      badge.textContent = '空闲';
+      btn.disabled = false;
+      btn.textContent = '立即开始每日扫描';
+    }
+    if (st.log_tail) {
+      logEl.textContent = st.log_tail;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+  } catch (e) {
+    // 忽略轮询偶发错误
+  }
+}
+
+async function startDailyScan() {
+  const btn = document.getElementById('daily-scan-btn');
+  btn.disabled = true;
+  try {
+    await apiFetch('/api/scan/daily', {method: 'POST'});
+    showToast('已启动后台每日扫描，下方日志将实时更新');
+    document.getElementById('daily-scan-log-wrap').open = true;
+    await pollDailyScanStatus();
+  } catch (e) {
+    showToast(e.message, true);
+    btn.disabled = false;
+  }
+}
 
 // 1. 日报归档与周/月报
 async function loadArchives() {

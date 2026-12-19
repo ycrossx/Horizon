@@ -231,3 +231,34 @@ def test_env_newline_injection_rejected(tmp_path: Path) -> None:
     env_path = tmp_path / ".env"
     with pytest.raises(ValueError):
         update_env_secrets(env_path, {"OPENAI_API_KEY": "bad\nHORIZON_WEB_PASSWORD=hacked"})
+
+
+def test_daily_scan_status_and_trigger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeProc:
+        pid = 43210
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _fake_exec(*_args, **kwargs):
+        stdout = kwargs.get("stdout")
+        if stdout is not None:
+            stdout.write("Horizon mock daily scan ok\n")
+            stdout.flush()
+        return _FakeProc()
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", _fake_exec)
+
+    client = _make_client(tmp_path)
+    client.post("/api/auth/login", json={"password": "super-secret-123"})
+
+    st0 = client.get("/api/scan/daily/status").json()
+    assert st0["status"] == "idle"
+
+    trig = client.post("/api/scan/daily")
+    assert trig.status_code == 202
+
+    st1 = client.get("/api/scan/daily/status").json()
+    assert st1["status"] in {"running", "success"}
+    if st1["status"] == "success":
+        assert "Horizon mock daily scan ok" in st1["log_tail"]

@@ -17,7 +17,7 @@ from ._file_utils import _atomic_write_text
 from .ai.prompting.deduplication import load_topic_dedup_system
 from .models import Config, ContentItem
 from .processing import ProfileRegistry
-from .processing.content import select_content, split_content
+from .processing.content import select_content
 
 
 def _resolve_item_profile(item: ContentItem, default_profile: str) -> str:
@@ -166,9 +166,8 @@ def build_agent_prompt_pack(
                 or item.metadata.get("channel")
                 or item.source_type.value
             )
-            content_parts = split_content(item.content)
             snippet = select_content(
-                content_parts.main,
+                item.content or "",
                 max_content_chars,
                 "head-middle-tail",
             ).strip()

@@ -126,6 +126,15 @@ rules, and block tool permissions.
 
 Configure which AI model analyzes and enriches your content.
 
+Set `ai.languages` to `["ru"]` for Russian Markdown digests or `["en", "ru"]`
+to produce both English and Russian digests. The same language setting applies
+to the overview and individual articles in multipart Markdown webhooks, webhook
+message titles, Feishu/Lark collapsible cards, and WeChat delivery notes.
+
+Fixed interface text (headings, labels, dates, message titles) is built in for
+`en`, `zh`, and `ru`. Other language tags still get AI-generated content in that
+language, but the fixed interface text falls back to English.
+
 For eligible ChatGPT subscribers, [Sign in with ChatGPT](chatgpt.md) provides an
 optional `openai-chatgpt` provider using the official ChatGPT plan-usage flow.
 Run `uv run horizon-chatgpt login`, then select a model with
@@ -157,6 +166,7 @@ Common API key variable names:
 | Aliyun DashScope | `DASHSCOPE_API_KEY` |
 | Doubao | `DOUBAO_API_KEY` |
 | DeepSeek | `DEEPSEEK_API_KEY` |
+| Atlas Cloud | `ATLASCLOUD_API_KEY` |
 
 **Anthropic Claude**:
 
@@ -290,6 +300,21 @@ request:
 ```
 
 Use the [DashScope compatible-mode](https://help.aliyun.com/zh/dashscope/developer-reference/use-dashscope-by-calling-openai-api) endpoint. Set `DASHSCOPE_API_KEY` in your `.env`. Optional: set `base_url` to override the default `https://dashscope.aliyuncs.com/compatible-mode/v1`.
+
+**Atlas Cloud** (OpenAI-compatible gateway):
+
+```json
+{
+  "ai": {
+    "provider": "atlascloud",
+    "model": "deepseek-ai/deepseek-v4-flash",
+    "api_key_env": "ATLASCLOUD_API_KEY",
+    "throttle_sec": 0
+  }
+}
+```
+
+Create a key in the [Atlas Cloud console](https://console.atlascloud.ai/api-keys) and set `ATLASCLOUD_API_KEY` in your `.env`. The default `base_url` is `https://api.atlascloud.ai/v1`. Model ids use the `vendor/model` form; list the current ones with `GET https://api.atlascloud.ai/v1/models`.
 
 **Ollama**:
 
@@ -550,8 +575,8 @@ Requires an [Apify](https://apify.com) account. Set `APIFY_TOKEN` in your `.env`
 - `keywords` — independent X search queries fetched via Apify scweet `source_mode: "search"`. These search beyond the configured `users`; they do not filter those users' timelines. Playwright mode logs a warning and skips keyword fetching.
 - `fetch_limit` — in Apify mode, the requested tweet limit per actor run is `max(100, fetch_limit)`. All configured users share one profile run, and each non-empty keyword query starts a separate search run. This is not a total limit for the Twitter source.
 - `category` — optional tag for balanced digest grouping (applies to all tweets from this source)
-- `fetch_reply_text` — when `true`, fetch actual reply bodies for important tweets and append them under `--- Top Comments ---` so the AI can factor in community discussion. Disabled by default.
-- `max_replies_per_tweet` — maximum reply lines to append per tweet (default: 3)
+- `fetch_reply_text` — when `true`, fetch actual reply bodies for important tweets and add them to each tweet's `comments` as typed entries (author, text, likes as `score`, reply count as `replies`). AI prompts render them under `--- Top Comments ---` so the AI can factor in community discussion. Disabled by default.
+- `max_replies_per_tweet` — maximum reply comments to store per tweet (default: 3)
 - `max_tweets_to_expand` — cap on how many tweets get reply expansion per run, to control Apify credit usage (default: 10)
 - `reply_min_likes` — only include replies with at least this many likes (default: 0)
 

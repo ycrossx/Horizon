@@ -105,6 +105,18 @@ class ProcessingResult(BaseModel):
     artifacts: Dict[str, ContentArtifact] = Field(default_factory=dict)
 
 
+class Comment(BaseModel):
+    """A community comment attached to a content item."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    author: Optional[str] = None
+    score: Optional[int] = None
+    replies: Optional[int] = None
+    source_type: Optional[SourceType] = None
+
+
 class ContentItem(BaseModel):
     """Unified content item model from any source."""
 
@@ -115,6 +127,7 @@ class ContentItem(BaseModel):
     title: str
     url: HttpUrl
     content: Optional[str] = None
+    comments: List[Comment] = Field(default_factory=list)
     author: Optional[str] = None
     published_at: datetime
     fetched_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -135,7 +148,9 @@ class AIProvider(str, Enum):
     DOUBAO = "doubao"
     MINIMAX = "minimax"
     DEEPSEEK = "deepseek"
+    ATLASCLOUD = "atlascloud"
     OLLAMA = "ollama"
+    LITELLM = "litellm"
 
 
 # Provider-specific defaults used by setup and provider-chain expansion.
@@ -187,10 +202,23 @@ AI_PROVIDER_DEFAULTS = {
         "api_key_env": "DEEPSEEK_API_KEY",
         "base_url": "https://api.deepseek.com",
     },
+    AIProvider.ATLASCLOUD: {
+        "model": "deepseek-ai/deepseek-v4-flash",
+        "api_key_env": "ATLASCLOUD_API_KEY",
+        "base_url": "https://api.atlascloud.ai/v1",
+    },
     AIProvider.OLLAMA: {
         "model": "llama3.1",
         "api_key_env": "",
         "base_url": "http://localhost:11434/v1",
+    },
+    # The model string picks the upstream (anthropic/..., bedrock/..., vertex_ai/...).
+    # Without a base_url LiteLLM calls the provider directly with its own env
+    # vars; with one, requests go through a LiteLLM proxy.
+    AIProvider.LITELLM: {
+        "model": "openai/gpt-4.1-mini",
+        "api_key_env": "LITELLM_API_KEY",
+        "base_url": None,
     },
 }
 

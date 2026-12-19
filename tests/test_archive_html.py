@@ -75,3 +75,46 @@ def test_build_html_archive_generates_index_and_issue_pages(tmp_path: Path):
     assert "开源大模型发布新版本" in index_html
     assert "区域安全峰会达成停火框架" in index_html
     assert "</script>" not in index_html.split("const records = ")[1].split(";\n")[0]
+
+    # 单期页包含顶部核心重点、紧凑列表和详情抽屉
+    assert 'id="highlightsSection"' in page_day1
+    assert 'id="detailDrawer"' in page_day1
+    assert 'id="viewModeBtn"' in page_day1
+
+
+def test_archive_html_parses_blocks_and_folds_secondary_items(tmp_path: Path):
+    summaries_dir = tmp_path / "summaries"
+    archive_dir = tmp_path / "archive"
+    summaries_dir.mkdir()
+
+    items_md = []
+    for i in range(1, 10):
+        score = "9.0" if i == 1 else "7.0"
+        items_md.append(
+            f'<a id="item-finance-news-{i}"></a>\n'
+            f"### [测试财经条目 {i}](https://example.com/{i}) ⭐️ {score}/10\n\n"
+            f"这是第 {i} 条摘要内容。\n\n"
+            f"rss · CNBC · 12月4日 06:0{i}\n\n"
+            f"**「背景」** 这是第 {i} 条背景信息。\n\n"
+            f"**「影响」** 这是第 {i} 条影响分析。\n\n"
+            f"**标签**: `#finance`, `#item{i}`\n\n---\n"
+        )
+    md = (
+        "# Horizon 每日速递 - 2026-12-05\n\n"
+        "> 从 100 条内容中筛选出 9 条重要资讯。\n\n"
+        "---\n\n"
+        "## 财经新闻\n\n"
+        + "\n".join(items_md)
+    )
+    (summaries_dir / "horizon-2026-12-05-zh.md").write_text(md, encoding="utf-8")
+
+    _, pages = build_html_archive(summaries_dir, archive_dir)
+    page_html = pages[0].read_text(encoding="utf-8")
+
+    # 超过 6 条的低分条目应折叠为次要资讯
+    assert "展开其余 3 条次要资讯" in page_html
+    assert "secondary-list hidden" in page_html
+    # 抽屉数据应完整保留背景与影响块
+    assert "这是第 1 条背景信息。" in page_html
+    assert "这是第 1 条影响分析。" in page_html
+

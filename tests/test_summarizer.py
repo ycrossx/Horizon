@@ -469,3 +469,28 @@ def test_generate_summary_preserves_normal_http_links():
     assert "[Important Item 1](https://example.com/items/1)" in result
     assert "[Discussion](https://example.com/discuss?id=1#comments)" in result
     assert 'href="https://docs.example.com/path?q=one&amp;lang=en"' in result
+
+
+def test_generate_summary_prepends_top_highlights_sorted_by_score():
+    items = [_make_item(i) for i in range(1, 6)]
+    scores = [7.0, 9.5, 8.0, 9.0, 7.5]
+    for item, score in zip(items, scores):
+        item.processing.analysis.score = score
+
+    summarizer = DailySummarizer(
+        profile_names={"tech-news": {"default": "Technology News", "zh": "科技新闻"}}
+    )
+    result = _run_async(
+        summarizer.generate_summary(items, date="2026-04-25", total_fetched=20, language="zh")
+    )
+
+    assert "**今日核心重点**" in result
+    hl_pos = result.index("**今日核心重点**")
+    toc_pos = result.index("**科技新闻**")
+    assert hl_pos < toc_pos
+    # 9.5 分条目应排在 9.0 分条目之前
+    assert result.index("[Important Item 2](#item-tech-news-2)") < result.index(
+        "[Important Item 4](#item-tech-news-4)"
+    )
+    assert "Summary for item 2." in result[hl_pos:toc_pos]
+

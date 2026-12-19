@@ -50,6 +50,7 @@ def _pangu(text: str) -> str:
 LABELS = {
     "en": {
         "header": "Horizon Daily",
+        "highlights": "Top Highlights",
         "source": "Source",
         "background": "Background",
         "discussion": "Discussion",
@@ -70,6 +71,7 @@ LABELS = {
     },
     "zh": {
         "header": "Horizon 每日速递",
+        "highlights": "今日核心重点",
         "source": "来源",
         "background": "背景",
         "discussion": "社区讨论",
@@ -207,6 +209,82 @@ class DailySummarizer:
         safe_profile_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", profile_id).strip("-")
         return f"item-{safe_profile_id or 'unclassified'}-{index}"
 
+    @staticmethod
+    def _score_value(score: float | str) -> float:
+        try:
+            return float(score)
+        except (TypeError, ValueError):
+            return 0.0
+
+    @staticmethod
+    def _extract_one_liner(item: ContentItem, language: str, max_len: int = 96) -> str:
+        """提取单句极简摘要，用于顶部「今日核心重点」高密度速览。"""
+        raw = ""
+        if item.processing:
+            artifact = item.processing.artifacts.get(language)
+            if artifact:
+                primary = next((b for b in artifact.blocks if b.primary), None)
+                if primary and primary.content.strip():
+                    raw = primary.content.strip()
+            if not raw and item.processing.analysis and item.processing.analysis.summary:
+                raw = item.processing.analysis.summary.strip()
+        if not raw:
+            return ""
+        text = " ".join(raw.split())
+        # 优先截取第一句，保证语义完整且高密度
+        m = re.search(r"[。！？!?]|(?:\.\s)", text)
+        if m and m.end() <= max_len + 12:
+            sentence = text[: m.end()].strip()
+        elif len(text) > max_len:
+            sentence = text[:max_len].rstrip("，,；;、 ") + "…"
+        else:
+            sentence = text
+        escaped = _escape_markdown(sentence)
+        return _pangu(escaped) if language == "zh" else escaped
+
+    def _build_highlights_block(
+        self,
+        view: DailySummaryView,
+        labels: dict,
+        language: str,
+        *,
+        max_items: int = 5,
+        use_external_url: bool = False,
+    ) -> str:
+        """当期条目较多时，生成顶部「今日核心重点」速览区块。"""
+        if view.item_count < 4:
+            return ""
+        all_entries = [
+            (group.name, view_item)
+            for group in view.groups
+            for view_item in group.items
+        ]
+        ranked = sorted(
+            enumerate(all_entries),
+            key=lambda pair: (-self._score_value(pair[1][1].score), pair[0]),
+        )[:max_items]
+
+        lines = [f"**{labels['highlights']}**"]
+        for _, (group_name, view_item) in ranked:
+            title = _escape_markdown(view_item.title)
+            sec_name = _escape_markdown(group_name)
+            if language == "zh":
+                title = _pangu(title)
+                sec_name = _pangu(sec_name)
+            if use_external_url:
+                url = _safe_url(view_item.item.url)
+                title_link = f"[{title}]({url})" if url else title
+            else:
+                title_link = f"[{title}](#{view_item.anchor_id})"
+            one_liner = self._extract_one_liner(view_item.item, language)
+            suffix = f" — {one_liner}" if one_liner else ""
+            lines.append(
+                f"- {title_link}（{sec_name} · \u2b50\ufe0f {view_item.score}/10）{suffix}"
+                if language == "zh"
+                else f"- {title_link} ({sec_name} · \u2b50\ufe0f {view_item.score}/10){suffix}"
+            )
+        return "\n".join(lines) + "\n\n"
+
     async def generate_summary(
         self,
         items: List[ContentItem],
@@ -271,7 +349,8 @@ class DailySummarizer:
             )
 
         toc = "\n\n".join(toc_sections) + "\n\n---\n\n"
-        return normalize_language(header + toc + "".join(body_sections), language)
+        highlights = self._build_highlights_block(view, labels, language)
+        return normalize_language(header + highlights + toc + "".join(body_sections), language)
 
     def generate_webhook_overview(
         self,
@@ -317,7 +396,14 @@ class DailySummarizer:
                 )
             sections.append("\n".join(entries))
 
-        return normalize_language(header + "\n\n".join(sections), language)
+        highlights = self._build_highlights_block(
+            view,
+            labels,
+            language,
+            max_items=3,
+            use_external_url=True,
+        )
+        return normalize_language(header + highlights + "\n\n".join(sections), language)
 
     def generate_webhook_item(
         self,

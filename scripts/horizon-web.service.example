@@ -1,0 +1,22 @@
+# Horizon 家庭服务器 Web 控制台 systemd 服务模板（裸机部署使用）
+# 安装方式：
+#   1. 将下方路径与用户名替换为服务器实际值
+#   2. sudo cp scripts/horizon-web.service.example /etc/systemd/system/horizon-web.service
+#   3. sudo systemctl daemon-reload && sudo systemctl enable --now horizon-web
+
+[Unit]
+Description=Horizon Home Server Web Console
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=horizon
+WorkingDirectory=/opt/Horizon
+EnvironmentFile=/opt/Horizon/.env
+ExecStart=/usr/local/bin/uv run horizon-web --host 0.0.0.0 --port 8080
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

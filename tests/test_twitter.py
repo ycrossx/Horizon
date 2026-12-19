@@ -5,8 +5,9 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import httpx
+import pytest
 
-from src.models import TwitterConfig
+from src.models import Comment, SourceType, TwitterConfig
 from src.scrapers.twitter import TwitterScraper
 from src.scrapers.twitter_playwright import TwitterPlaywrightScraper
 
@@ -77,41 +78,34 @@ def _status_resp(status="SUCCEEDED"):
 # Existing fetch tests
 # ---------------------------------------------------------------------------
 
-def test_disabled_returns_empty():
-    transport = httpx.MockTransport(lambda r: httpx.Response(200, json=[]))
-    client = httpx.AsyncClient(transport=transport)
-    result = asyncio.run(
-        TwitterScraper(_make_config(enabled=False), client).fetch(
-            datetime.now(timezone.utc)
-        )
-    ).items
-    asyncio.run(client.aclose())
-    assert result == []
+def _fetch(config, handler, since=None):
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await TwitterScraper(config, client).fetch(
+                since or datetime.now(timezone.utc) - timedelta(hours=1)
+            )
+
+    return asyncio.run(run())
 
 
-def test_no_users_returns_empty():
-    transport = httpx.MockTransport(lambda r: httpx.Response(200, json=[]))
-    client = httpx.AsyncClient(transport=transport)
-    result = asyncio.run(
-        TwitterScraper(_make_config(users=[], keywords=[]), client).fetch(
-            datetime.now(timezone.utc)
-        )
-    ).items
-    asyncio.run(client.aclose())
-    assert result == []
+def _no_request(request):
+    pytest.fail(f"Unexpected Apify request: {request.url.path}")
 
 
-def test_missing_token_returns_empty(monkeypatch):
+@pytest.mark.parametrize("options", [{"enabled": False}, {"users": [], "keywords": []}])
+def test_inactive_sources_skip_apify(monkeypatch, options):
+    monkeypatch.setenv("APIFY_TOKEN", "test_token")
+    result = _fetch(_make_config(**options), _no_request)
+    assert result.status == "empty"
+    assert result.successful == 0
+
+
+@pytest.mark.parametrize("options", [{}, {"users": [], "keywords": ["AI"]}])
+def test_missing_token_reports_credentials_failure(monkeypatch, options):
     monkeypatch.delenv("APIFY_TOKEN", raising=False)
-    transport = httpx.MockTransport(lambda r: httpx.Response(200, json=[]))
-    client = httpx.AsyncClient(transport=transport)
-    result = asyncio.run(
-        TwitterScraper(_make_config(), client).fetch(datetime.now(timezone.utc))
-    )
-    asyncio.run(client.aclose())
-    assert result.items == []
+    result = _fetch(_make_config(**options), _no_request)
     assert result.status == "failure"
-    assert "credentials" in result.failures
+    assert set(result.failures) == {"credentials"}
 
 
 def test_successful_fetch_returns_items(monkeypatch):
@@ -128,12 +122,7 @@ def test_successful_fetch_returns_items(monkeypatch):
             return httpx.Response(200, json=tweets)
         raise AssertionError(f"Unexpected: {request.url}")
 
-    transport = httpx.MockTransport(handler)
-    client = httpx.AsyncClient(transport=transport)
-    result = asyncio.run(
-        TwitterScraper(_make_config(profile="twitter-profile"), client).fetch(since)
-    ).items
-    asyncio.run(client.aclose())
+    result = _fetch(_make_config(profile="twitter-profile"), handler, since).items
 
     assert len(result) == 2
     assert result[0].source_type.value == "twitter"
@@ -201,47 +190,41 @@ def test_filters_old_tweets(monkeypatch):
             return httpx.Response(200, json=[_tweet("1", created_at=old)])
         raise AssertionError(f"Unexpected: {request.url}")
 
-    transport = httpx.MockTransport(handler)
-    client = httpx.AsyncClient(transport=transport)
-    result = asyncio.run(TwitterScraper(_make_config(), client).fetch(since)).items
-    asyncio.run(client.aclose())
-    assert result == []
+    result = _fetch(_make_config(), handler, since)
+    assert result.status == "empty"
+    assert result.successful == 1
 
 
-def test_run_failure_returns_empty(monkeypatch):
+@pytest.mark.parametrize("options,source,status", [
+    ({}, "profiles", "FAILED"),
+    ({"users": [], "keywords": ["AI"]}, "search:AI", "TIMED-OUT"),
+])
+def test_failed_run_reports_source_without_fetching_dataset(monkeypatch, options, source, status):
     monkeypatch.setenv("APIFY_TOKEN", "test_token")
+    calls = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.method)
         if "/runs" in request.url.path and request.method == "POST":
             return httpx.Response(200, json=_run_resp())
         if "/actor-runs/" in request.url.path:
-            return httpx.Response(200, json=_status_resp("FAILED"))
-        raise AssertionError(f"Unexpected: {request.url}")
+            return httpx.Response(200, json=_status_resp(status))
+        pytest.fail(f"Unexpected request: {request.url.path}")
 
-    transport = httpx.MockTransport(handler)
-    client = httpx.AsyncClient(transport=transport)
-    result = asyncio.run(
-        TwitterScraper(_make_config(), client).fetch(
-            datetime.now(timezone.utc) - timedelta(hours=1)
-        )
-    )
-    asyncio.run(client.aclose())
-    assert result.items == []
+    result = _fetch(_make_config(**options), handler)
+    assert calls == ["POST", "GET"]
     assert result.status == "failure"
+    assert "failed or timed out" in result.failures[source]
 
 
-def test_start_run_http_error_returns_empty(monkeypatch):
+@pytest.mark.parametrize("options,source", [
+    ({}, "profiles"), ({"users": [], "keywords": ["AI"]}, "search:AI"),
+])
+def test_start_run_http_error_reports_source(monkeypatch, options, source):
     monkeypatch.setenv("APIFY_TOKEN", "test_token")
-    transport = httpx.MockTransport(lambda r: httpx.Response(500, text="error"))
-    client = httpx.AsyncClient(transport=transport)
-    result = asyncio.run(
-        TwitterScraper(_make_config(), client).fetch(
-            datetime.now(timezone.utc) - timedelta(hours=1)
-        )
-    )
-    asyncio.run(client.aclose())
-    assert result.items == []
+    result = _fetch(_make_config(**options), lambda r: httpx.Response(500, text="error"))
     assert result.status == "failure"
+    assert "Failed to start" in result.failures[source]
 
 
 def test_no_results_item_skipped(monkeypatch):
@@ -334,12 +317,7 @@ def test_keywords_only_fetch_returns_items(monkeypatch):
             return httpx.Response(200, json=tweets)
         raise AssertionError(f"Unexpected: {request.url}")
 
-    transport = httpx.MockTransport(handler)
-    client = httpx.AsyncClient(transport=transport)
-    result = asyncio.run(
-        TwitterScraper(_make_config(users=[], keywords=["LLM"]), client).fetch(since)
-    ).items
-    asyncio.run(client.aclose())
+    result = _fetch(_make_config(users=[], keywords=["LLM"]), handler, since).items
 
     assert len(result) == 1
     assert result[0].id == "twitter:tweet:k1"
@@ -348,52 +326,6 @@ def test_keywords_only_fetch_returns_items(monkeypatch):
     assert posted["payload"]["search_query"] == "LLM"
     assert posted["payload"]["search_sort"] == "Latest"
     assert posted["payload"]["max_items"] == 100
-
-
-def test_missing_token_with_keywords_returns_empty(monkeypatch):
-    monkeypatch.delenv("APIFY_TOKEN", raising=False)
-    transport = httpx.MockTransport(lambda r: httpx.Response(200, json=[]))
-    client = httpx.AsyncClient(transport=transport)
-    result = asyncio.run(
-        TwitterScraper(_make_config(users=[], keywords=["AI"]), client).fetch(
-            datetime.now(timezone.utc)
-        )
-    ).items
-    asyncio.run(client.aclose())
-    assert result == []
-
-
-def test_empty_users_and_keywords_returns_empty():
-    transport = httpx.MockTransport(lambda r: httpx.Response(200, json=[]))
-    client = httpx.AsyncClient(transport=transport)
-    result = asyncio.run(
-        TwitterScraper(_make_config(users=[], keywords=[]), client).fetch(
-            datetime.now(timezone.utc)
-        )
-    ).items
-    asyncio.run(client.aclose())
-    assert result == []
-
-
-def test_keyword_run_timed_out_returns_empty(monkeypatch):
-    monkeypatch.setenv("APIFY_TOKEN", "test_token")
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if "/runs" in request.url.path and request.method == "POST":
-            return httpx.Response(200, json=_run_resp())
-        if "/actor-runs/" in request.url.path:
-            return httpx.Response(200, json=_status_resp("TIMED-OUT"))
-        raise AssertionError(f"Unexpected: {request.url}")
-
-    transport = httpx.MockTransport(handler)
-    client = httpx.AsyncClient(transport=transport)
-    result = asyncio.run(
-        TwitterScraper(_make_config(users=[], keywords=["AI"]), client).fetch(
-            datetime.now(timezone.utc) - timedelta(hours=1)
-        )
-    ).items
-    asyncio.run(client.aclose())
-    assert result == []
 
 
 def test_keyword_failure_does_not_drop_user_tweets(monkeypatch):
@@ -417,14 +349,7 @@ def test_keyword_failure_does_not_drop_user_tweets(monkeypatch):
             raise AssertionError("failed keyword run should not fetch dataset")
         raise AssertionError(f"Unexpected: {request.url}")
 
-    transport = httpx.MockTransport(handler)
-    client = httpx.AsyncClient(transport=transport)
-    result = asyncio.run(
-        TwitterScraper(
-            _make_config(users=["karpathy"], keywords=["AI"]), client
-        ).fetch(since)
-    )
-    asyncio.run(client.aclose())
+    result = _fetch(_make_config(users=["karpathy"], keywords=["AI"]), handler, since)
 
     assert len(result.items) == 1
     assert result.items[0].id == "twitter:tweet:u1"
@@ -445,28 +370,9 @@ def test_keyword_no_results_returns_empty(monkeypatch):
             return httpx.Response(200, json=[{"noResults": True}])
         raise AssertionError(f"Unexpected: {request.url}")
 
-    transport = httpx.MockTransport(handler)
-    client = httpx.AsyncClient(transport=transport)
-    result = asyncio.run(
-        TwitterScraper(_make_config(users=[], keywords=["nobody-uses-this"]), client).fetch(
-            since
-        )
-    ).items
-    asyncio.run(client.aclose())
-    assert result == []
-
-
-def test_keyword_start_run_http_error_returns_empty(monkeypatch):
-    monkeypatch.setenv("APIFY_TOKEN", "test_token")
-    transport = httpx.MockTransport(lambda r: httpx.Response(500, text="error"))
-    client = httpx.AsyncClient(transport=transport)
-    result = asyncio.run(
-        TwitterScraper(_make_config(users=[], keywords=["AI"]), client).fetch(
-            datetime.now(timezone.utc) - timedelta(hours=1)
-        )
-    ).items
-    asyncio.run(client.aclose())
-    assert result == []
+    result = _fetch(_make_config(users=[], keywords=["nobody-uses-this"]), handler, since)
+    assert result.status == "empty"
+    assert result.successful == 1
 
 
 def test_users_and_keywords_dedupe_by_id(monkeypatch):
@@ -541,8 +447,8 @@ def test_fetch_replies_disabled_by_default():
     assert cfg.fetch_reply_text is False
 
 
-def test_fetch_replies_appends_top_comments(monkeypatch):
-    """When fetch_reply_text=True, reply lines are appended under Top Comments."""
+def test_fetch_replies_returns_typed_comments(monkeypatch):
+    """When fetch_reply_text=True, replies come back as typed comments."""
     monkeypatch.setenv("APIFY_TOKEN", "test_token")
 
     replies = [
@@ -588,20 +494,38 @@ def test_fetch_replies_appends_top_comments(monkeypatch):
         metadata={"tweet_id": "42", "conversation_id": "42"},
     )
 
-    reply_lines = asyncio.run(scraper.fetch_replies_for_item(item))
+    comments = asyncio.run(scraper.fetch_replies_for_item(item))
     asyncio.run(client.aclose())
 
     # min_likes=1 filters out dave (0 likes); max 3 returned sorted by score
-    assert len(reply_lines) == 3
-    # alice (20 likes) should be first
-    assert "alice" in reply_lines[0]
-    assert "Interesting take!" in reply_lines[0]
-    # dave (0 likes) filtered out
-    assert not any("dave" in l for l in reply_lines)
+    assert comments == [
+        Comment(
+            text="Interesting take!",
+            author="alice",
+            score=20,
+            replies=0,
+            source_type=SourceType.TWITTER,
+        ),
+        Comment(
+            text="Great point!",
+            author="carol",
+            score=15,
+            replies=0,
+            source_type=SourceType.TWITTER,
+        ),
+        Comment(
+            text="I disagree because...",
+            author="bob",
+            score=5,
+            replies=0,
+            source_type=SourceType.TWITTER,
+        ),
+    ]
+    assert item.comments == []
 
 
-def test_append_discussion_content_adds_marker():
-    from src.models import ContentItem, SourceType
+def test_append_discussion_content_appends_to_comments_without_touching_body():
+    from src.models import ContentItem
 
     item = ContentItem(
         id="twitter:tweet:1",
@@ -613,14 +537,21 @@ def test_append_discussion_content_adds_marker():
         published_at=datetime.now(timezone.utc),
         metadata={},
     )
-    changed = TwitterScraper.append_discussion_content(item, ["[@alice | ❤️ 5 | 💬 1] reply text"])
+    reply = Comment(
+        text="reply text",
+        author="alice",
+        score=5,
+        replies=1,
+        source_type=SourceType.TWITTER,
+    )
+    changed = TwitterScraper.append_discussion_content(item, [reply])
     assert changed is True
-    assert "--- Top Comments ---" in item.content
-    assert "alice" in item.content
+    assert item.content == "original text"
+    assert item.comments == [reply]
 
 
 def test_append_discussion_content_empty_lines_no_change():
-    from src.models import ContentItem, SourceType
+    from src.models import ContentItem
 
     item = ContentItem(
         id="twitter:tweet:2",
@@ -635,6 +566,82 @@ def test_append_discussion_content_empty_lines_no_change():
     changed = TwitterScraper.append_discussion_content(item, [])
     assert changed is False
     assert item.content == "original"
+    assert item.comments == []
+
+
+def test_append_discussion_content_deduplicates_by_source_author_and_text():
+    from src.models import ContentItem
+
+    existing = Comment(
+        text="reply text",
+        author="alice",
+        score=5,
+        replies=1,
+        source_type=SourceType.TWITTER,
+    )
+    same_identity_different_counts = Comment(
+        text="reply text",
+        author="alice",
+        score=99,
+        replies=7,
+        source_type=SourceType.TWITTER,
+    )
+    same_text_from_other_source = Comment(
+        text="reply text",
+        author="alice",
+        score=5,
+        replies=0,
+        source_type=SourceType.REDDIT,
+    )
+    new_reply = Comment(
+        text="another reply",
+        author="bob",
+        score=1,
+        replies=0,
+        source_type=SourceType.TWITTER,
+    )
+    item = ContentItem(
+        id="twitter:tweet:3",
+        source_type=SourceType.TWITTER,
+        title="test",
+        url="https://twitter.com/x/status/3",
+        content="original",
+        author="x",
+        published_at=datetime.now(timezone.utc),
+        comments=[existing],
+    )
+
+    changed = TwitterScraper.append_discussion_content(
+        item,
+        [same_identity_different_counts, same_text_from_other_source, new_reply],
+    )
+
+    assert changed is True
+    assert item.comments == [existing, same_text_from_other_source, new_reply]
+    assert TwitterScraper.append_discussion_content(item, [same_identity_different_counts]) is False
+    assert len(item.comments) == 3
+
+
+def test_reply_text_is_truncated_to_280_characters():
+    scraper = TwitterScraper(_make_config(), None)
+    item = scraper._parse_item(_tweet("42"), datetime.now(timezone.utc) - timedelta(days=1))
+    assert item is not None
+
+    comments = scraper._extract_reply_comments(
+        item,
+        [_reply_row("long", "alice", text="x" * 300, likes=3)],
+        3,
+    )
+
+    assert comments == [
+        Comment(
+            text="x" * 280,
+            author="alice",
+            score=3,
+            replies=0,
+            source_type=SourceType.TWITTER,
+        )
+    ]
 
 
 def test_fetch_replies_no_conversation_id_returns_empty(monkeypatch):
@@ -751,11 +758,13 @@ def test_self_replies_use_account_handle_not_display_name():
     raw = _tweet("original", screen_name="karpathy")
     raw["user"]["name"] = "Andrej Karpathy"
     item = scraper._parse_item(raw, datetime.now(timezone.utc) - timedelta(days=1))
-    lines = scraper._extract_reply_lines(item, [
+    comments = scraper._extract_reply_comments(item, [
         _reply_row("self", handle="KARPATHY", text="Author follow-up", likes=100),
         _reply_row("other", handle="alice", text="Independent discussion", likes=10),
     ], 3)
     assert item.author == "Andrej Karpathy"
-    assert len(lines) == 1
-    assert "alice" in lines[0]
-    assert "Author follow-up" not in lines[0]
+    assert len(comments) == 1
+    assert comments[0].author == "alice"
+    assert comments[0].text == "Independent discussion"
+    assert comments[0].source_type is SourceType.TWITTER
+    assert "Author follow-up" not in comments[0].text

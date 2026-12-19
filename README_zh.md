@@ -346,6 +346,13 @@ Horizon 支持通过多种方式发布和分发生成的日报：
   使用 QQ 扫码，或搜索群号加入。
 </p>
 
+### 社区项目
+
+由 Horizon 用户围绕 Horizon 开发的项目，由各自作者维护。
+
+- [MastHead](https://github.com/ianewsfr-a11y/masthead)：Horizon 的本地 Web 控制台。可以创建和编辑领域，按阶段运行流水线，并查看每条新闻被保留、合并或丢弃的原因。
+- [Hovq](https://github.com/DEGSOL/HorizonManager)：自部署 Horizon 的 Android 客户端。通过 SSH 连接你的 VPS，可在 Ubuntu Server 24.04 LTS 或 Debian 12 上安装 Horizon，管理信息源和定时任务，阅读日报，并在新日报生成时推送通知。
+
 ## 贡献
 
 欢迎贡献！请随时提交 Issue 或 Pull Request。

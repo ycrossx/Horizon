@@ -47,6 +47,7 @@ litellm = [
 horizon = "src.main:main"
 horizon-mcp = "src.mcp.server:main"
 horizon-web = "src.web.server:main"
+horizon-digest = "src.periodic_digest:main"
 horizon-wizard = "src.setup.wizard:main"
 horizon-chatgpt = "src.setup.chatgpt:main"
 horizon-webhook = "src.services.webhook_cli:main"

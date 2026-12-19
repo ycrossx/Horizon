@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import date
 import io
 from pathlib import Path
 import re
@@ -24,6 +25,11 @@ from starlette.responses import (
 from starlette.routing import Route
 
 from ..health import summarize_health
+from ..periodic_digest import (
+    generate_periodic_digest,
+    list_periodic_reports,
+    parse_period_id_range,
+)
 from ..trackers.github_top import run_github_tracker
 from ..trackers.starter_story import run_starter_story_tracker
 from ..trackers.store import (
@@ -87,7 +93,7 @@ def _collect_archive_issues(data_dir: Path) -> Dict[str, Any]:
         for path in sorted(archive_dir.iterdir()):
             if not path.is_file() or path.suffix.lower() != ".html":
                 continue
-            if path.name == "index.html":
+            if path.name == "index.html" or path.name.startswith(("weekly-", "monthly-")):
                 continue
             m = _DATE_RE.search(path.name)
             if not m:
@@ -100,7 +106,7 @@ def _collect_archive_issues(data_dir: Path) -> Dict[str, Any]:
 
     if summaries_dir.is_dir():
         for path in sorted(summaries_dir.iterdir()):
-            if not path.is_file():
+            if not path.is_file() or path.name.startswith(("weekly-", "monthly-")):
                 continue
             m = _DATE_RE.search(path.name)
             if not m:
@@ -130,7 +136,50 @@ def _collect_archive_issues(data_dir: Path) -> Dict[str, Any]:
     return {
         "has_index": (archive_dir / "index.html").is_file(),
         "issues": sorted_issues,
+        "periodic": list_periodic_reports(data_dir),
     }
+
+
+def _build_period_zip(data_dir: Path, period_key: str) -> Optional[bytes]:
+    """将指定周/月的周期总结及同期全部日报打包为 ZIP（便于交给外部 Agent 分析）。"""
+    try:
+        _period, _pid, start_d, end_d = parse_period_id_range(period_key)
+    except ValueError:
+        return None
+
+    files_to_pack: List[tuple[str, Path]] = []
+    summaries_dir = data_dir / "summaries"
+    archive_dir = data_dir / "archive"
+
+    if summaries_dir.is_dir():
+        for path in sorted(summaries_dir.iterdir()):
+            if not path.is_file():
+                continue
+            if path.name.startswith(f"{period_key}-"):
+                files_to_pack.append((f"periodic/{path.name}", path))
+                continue
+            m = _DATE_RE.search(path.name)
+            if m and path.name.startswith("horizon-") and path.suffix.lower() == ".md":
+                try:
+                    d = date.fromisoformat(m.group(1))
+                    if start_d <= d <= end_d:
+                        files_to_pack.append((f"daily/{path.name}", path))
+                except ValueError:
+                    pass
+
+    if archive_dir.is_dir():
+        for path in sorted(archive_dir.iterdir()):
+            if path.is_file() and path.name.startswith(f"{period_key}-") and path.suffix.lower() == ".html":
+                files_to_pack.append((f"periodic/{path.name}", path))
+
+    if not files_to_pack:
+        return None
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for arcname, file_path in files_to_pack:
+            zf.write(file_path, arcname=arcname)
+    return buf.getvalue()
 
 
 def _build_issue_zip(data_dir: Path, date_str: str) -> Optional[bytes]:
@@ -313,6 +362,46 @@ def create_app(
             },
         )
 
+    async def api_download_period_zip(request: Request) -> Response:
+        period_key = request.path_params.get("period_key", "")
+        payload = _build_period_zip(d_dir, period_key)
+        if payload is None:
+            return JSONResponse({"error": f"未找到周期 {period_key} 的相关文档"}, status_code=404)
+        return Response(
+            content=payload,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="horizon-{period_key}.zip"'
+            },
+        )
+
+    async def api_generate_periodic(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        period = str((body or {}).get("period") or "").strip().lower()
+        if period not in {"weekly", "monthly"}:
+            return JSONResponse({"error": "period 必须为 weekly 或 monthly"}, status_code=400)
+        raw_date = (body or {}).get("date")
+        try:
+            ref_d = date.fromisoformat(str(raw_date)) if raw_date else None
+        except ValueError:
+            return JSONResponse({"error": "date 格式必须为 YYYY-MM-DD"}, status_code=400)
+
+        try:
+            result = await generate_periodic_digest(
+                d_dir,
+                period,  # type: ignore[arg-type]
+                config_path=c_path,
+                ref_date=ref_d,
+            )
+            return JSONResponse({"ok": True, "result": result})
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"error": f"生成周期总结失败：{exc}"}, status_code=502)
+
     # --- 信息源健康诊断 ---
     async def api_health(_request: Request) -> Response:
         return JSONResponse(summarize_health(d_dir))
@@ -437,6 +526,8 @@ def create_app(
         Route("/archive/{filename:path}", serve_archive_file, methods=["GET"]),
         Route("/api/download/file", api_download_file, methods=["GET"]),
         Route("/api/download/zip/{date:str}", api_download_zip, methods=["GET"]),
+        Route("/api/download/period-zip/{period_key:str}", api_download_period_zip, methods=["GET"]),
+        Route("/api/periodic/generate", api_generate_periodic, methods=["POST"]),
         Route("/api/health", api_health, methods=["GET"]),
         Route("/api/health/toggle-source", api_toggle_source, methods=["POST"]),
         Route("/api/config", api_get_config, methods=["GET"]),

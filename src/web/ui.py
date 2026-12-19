@@ -350,6 +350,33 @@ def render_console_html() -> str:
     margin-right: 5px;
     margin-top: 4px;
   }
+  .readme-box {
+    margin-top: 8px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    font-size: 13px;
+    color: var(--text);
+    white-space: pre-line;
+  }
+  .highlights-list {
+    margin: 8px 0 0;
+    padding-left: 18px;
+    font-size: 13px;
+    color: var(--text);
+  }
+  .highlights-list li {
+    margin-bottom: 3px;
+  }
+  .meta-line {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--muted);
+  }
   .preview-frame {
     width: 100%;
     height: 68vh;
@@ -406,7 +433,21 @@ def render_console_html() -> str:
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">日报归档与产物下载</h2>
+            <h2 class="card-title">周报与月报（二次蒸馏总结）</h2>
+            <div class="muted">基于同期精选日报单次 LLM 蒸馏，合并跨日主线；支持打包下载同期全部文档供外部 Agent 分析</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-primary btn-sm" id="gen-weekly-btn" onclick="generatePeriodic('weekly')">生成本周总结</button>
+            <button class="btn btn-sm" id="gen-monthly-btn" onclick="generatePeriodic('monthly')">生成本月总结</button>
+          </div>
+        </div>
+        <div id="periodic-list" class="muted">加载中...</div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">每日日报归档与产物下载</h2>
             <div class="muted">在线浏览精选日报与全量原始池，支持单文件下载或整期 ZIP 打包</div>
           </div>
           <div style="display:flex;gap:8px;">
@@ -556,12 +597,40 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
   };
 });
 
-// 1. 日报归档
+// 1. 日报归档与周/月报
 async function loadArchives() {
   const el = document.getElementById('archives-list');
+  const pEl = document.getElementById('periodic-list');
   try {
     const data = await apiFetch('/api/archives');
     document.getElementById('archive-index-link').style.display = data.has_index ? 'inline-flex' : 'none';
+
+    const periodic = data.periodic || [];
+    if (!periodic.length) {
+      pEl.innerHTML = '<div class="muted">暂无周报或月报，点击右上角按钮可基于已有日报立即生成。</div>';
+    } else {
+      pEl.innerHTML = '<table><thead><tr><th>类型</th><th>周期</th><th>在线浏览</th><th>单文件下载</th><th>整周期打包（含同期日报）</th></tr></thead><tbody>' +
+        periodic.map(r => {
+          const badge = r.period === 'weekly'
+            ? '<span class="badge badge-up">周报</span>'
+            : '<span class="badge badge-new">月报</span>';
+          const viewBtn = r.html_file
+            ? `<button class="btn btn-sm" onclick="openPreview('${esc(r.html_file)}')">在线阅读</button>`
+            : '<span class="muted">-</span>';
+          const dls = [
+            `<a class="btn btn-sm" href="/api/download/file?kind=summary&name=${encodeURIComponent(r.md_file)}">MD</a>`,
+            r.html_file ? `<a class="btn btn-sm" href="/api/download/file?kind=archive&name=${encodeURIComponent(r.html_file)}">HTML</a>` : ''
+          ].filter(Boolean).join('');
+          return `<tr>
+            <td>${badge}</td>
+            <td><strong>${esc(r.period_id)}</strong> <span class="muted">(${esc(r.language)})</span></td>
+            <td>${viewBtn}</td>
+            <td><div style="display:flex;gap:6px;">${dls}</div></td>
+            <td><a class="btn btn-sm btn-primary" href="/api/download/period-zip/${encodeURIComponent(r.period_key)}">下载整周期 ZIP</a></td>
+          </tr>`;
+        }).join('') + '</tbody></table>';
+    }
+
     if (!data.issues || !data.issues.length) {
       el.innerHTML = '<div class="muted">暂无归档日报，请先运行一次 Horizon 生成日报。</div>';
       return;
@@ -614,6 +683,27 @@ function closePreview() {
   document.getElementById('preview-card').style.display = 'none';
 }
 
+async function generatePeriodic(period) {
+  const btn = document.getElementById(period === 'weekly' ? 'gen-weekly-btn' : 'gen-monthly-btn');
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '生成中...';
+  try {
+    const res = await apiFetch('/api/periodic/generate', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({period})
+    });
+    showToast(`已生成 ${res.result.period_id} 总结（基于 ${res.result.source_count} 份文档）`);
+    await loadArchives();
+  } catch (e) {
+    showToast(e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
 // 2 & 3. 独立追踪器
 function renderStatusBadge(item) {
   if (item.status === 'new') return '<span class="badge badge-new">NEW 新上榜</span>';
@@ -635,19 +725,42 @@ function renderTrackerSnapshot(name, cfg, snap) {
     listEl.innerHTML = '<div class="muted">本次扫描未获取到条目。</div>';
     return;
   }
-  listEl.innerHTML = snap.items.map(it => {
+  listEl.innerHTML = snap.items.map((it, idx) => {
     const m = it.metrics || {};
-    const extra = name === 'github'
+    const extraParts = name === 'github'
       ? [
           m.language ? `语言: ${m.language}` : '',
           m.stars != null ? `★ ${m.stars.toLocaleString()}` : (m.stars_text ? `★ ${m.stars_text}` : ''),
           m.stars_today || '',
+          m.forks != null ? `Forks: ${m.forks.toLocaleString()}` : '',
+          m.license ? `协议: ${m.license}` : '',
+          m.created_at ? `创建: ${String(m.created_at).slice(0, 7)}` : '',
           it.updated_at ? `更新: ${String(it.updated_at).slice(0, 10)}` : ''
-        ].filter(Boolean).join(' · ')
+        ].filter(Boolean)
       : [
           it.source_label || '',
           it.published_at ? String(it.published_at).slice(0, 16).replace('T', ' ') : ''
-        ].filter(Boolean).join(' · ');
+        ].filter(Boolean);
+    const homepageLink = (name === 'github' && it.homepage)
+      ? `<a href="${esc(it.homepage)}" target="_blank" rel="noopener">官网 / Demo ↗</a>`
+      : '';
+    const highlights = (it.highlights && it.highlights.length)
+      ? `<ul class="highlights-list">${it.highlights.map(h => `<li>${esc(h)}</li>`).join('')}</ul>`
+      : '';
+    let readmeHtml = '';
+    if (it.readme_intro) {
+      const fullText = String(it.readme_intro);
+      if (fullText.length > 240) {
+        const shortText = fullText.slice(0, 240) + '...';
+        const boxId = `readme-${name}-${idx}`;
+        readmeHtml = `<div class="readme-box">
+          <div id="${boxId}-short">${esc(shortText)} <a href="javascript:void(0)" onclick="toggleReadme('${boxId}')">展开全文</a></div>
+          <div id="${boxId}-full" style="display:none;">${esc(fullText)} <a href="javascript:void(0)" onclick="toggleReadme('${boxId}')">收起</a></div>
+        </div>`;
+      } else {
+        readmeHtml = `<div class="readme-box">${esc(fullText)}</div>`;
+      }
+    }
     const tags = (it.tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join('');
     return `<div class="tracker-item">
       <div class="rank-num">#${it.rank}</div>
@@ -655,13 +768,25 @@ function renderTrackerSnapshot(name, cfg, snap) {
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <a href="${esc(it.url)}" target="_blank" rel="noopener" style="font-weight:600;font-size:15px;">${esc(it.title)}</a>
           ${renderStatusBadge(it)}
+          ${homepageLink}
         </div>
-        ${it.description ? `<div class="muted" style="margin-top:4px;">${esc(it.description)}</div>` : ''}
-        <div class="muted" style="margin-top:6px;font-size:12px;">${esc(extra)}</div>
-        ${tags ? `<div>${tags}</div>` : ''}
+        ${it.description ? `<div style="margin-top:4px;font-size:14px;">${esc(it.description)}</div>` : ''}
+        <div class="meta-line">${extraParts.map(p => `<span>${esc(p)}</span>`).join('')}</div>
+        ${highlights}
+        ${readmeHtml}
+        ${tags ? `<div style="margin-top:6px;">${tags}</div>` : ''}
       </div>
     </div>`;
   }).join('');
+}
+
+function toggleReadme(boxId) {
+  const s = document.getElementById(boxId + '-short');
+  const f = document.getElementById(boxId + '-full');
+  if (!s || !f) return;
+  const showingShort = s.style.display !== 'none';
+  s.style.display = showingShort ? 'none' : 'block';
+  f.style.display = showingShort ? 'block' : 'none';
 }
 
 async function loadTracker(name) {

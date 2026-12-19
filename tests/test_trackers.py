@@ -6,7 +6,11 @@ import httpx
 import pytest
 
 from src.health import summarize_health
-from src.trackers.github_top import parse_github_trending_html, run_github_tracker
+from src.trackers.github_top import (
+    extract_readme_summary,
+    parse_github_trending_html,
+    run_github_tracker,
+)
 from src.trackers.starter_story import (
     discover_youtube_rss_url,
     parse_rss_entries,
@@ -92,6 +96,33 @@ def test_parse_github_trending_and_diff() -> None:
     assert diffed[1]["rank_delta"] == -1
 
 
+def test_extract_readme_summary_filters_badges_and_code() -> None:
+    sample_readme = """
+# Awesome AI Toolkit
+[![Build](https://img.shields.io/badge/build-passing-green)](https://ci.example.com)
+
+Awesome AI Toolkit is a lightweight local-first framework for orchestrating autonomous agents on consumer hardware with zero external cloud dependencies.
+
+```bash
+pip install awesome-ai
+```
+
+## Key Features
+- **Fast Local Execution**: Runs quantized models smoothly on laptops and home servers.
+- **Modular Plugins**: Drop-in support for custom tools, RSS feeds, and web dashboards.
+
+## Installation
+- Should be skipped because it is under Installation.
+"""
+    intro, highlights = extract_readme_summary(sample_readme)
+    assert "lightweight local-first framework" in intro
+    assert "pip install" not in intro
+    assert "img.shields.io" not in intro
+    assert len(highlights) == 2
+    assert any("Fast Local Execution" in h for h in highlights)
+    assert all("Installation" not in h for h in highlights)
+
+
 def test_run_github_tracker_with_mock_http(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if "github.com/trending" in str(request.url):
@@ -102,9 +133,24 @@ def test_run_github_tracker_with_mock_http(tmp_path: Path) -> None:
                 json={
                     "stargazers_count": 12400,
                     "forks_count": 900,
+                    "homepage": "https://awesome-ai.dev",
+                    "license": {"spdx_id": "MIT"},
+                    "created_at": "2025-05-01T00:00:00Z",
+                    "default_branch": "main",
                     "topics": ["ai", "llm"],
                     "pushed_at": "2026-12-19T02:00:00Z",
                 },
+            )
+        if "raw.githubusercontent.com/acme/awesome-ai/main/README.md" in str(request.url):
+            return httpx.Response(
+                200,
+                text=(
+                    "# Awesome AI\n\n"
+                    "A comprehensive open-source toolkit designed for building fast local AI pipelines on home servers.\n\n"
+                    "## Features\n"
+                    "- Zero cloud lock-in with full local privacy.\n"
+                    "- Native support for streaming outputs and structured extraction.\n"
+                ),
             )
         return httpx.Response(403, json={"message": "rate limit"})
 
@@ -120,7 +166,11 @@ def test_run_github_tracker_with_mock_http(tmp_path: Path) -> None:
     assert snap["item_count"] == 2
     assert snap["new_count"] == 2
     assert snap["items"][0]["metrics"]["stars"] == 12400
+    assert snap["items"][0]["metrics"]["license"] == "MIT"
+    assert snap["items"][0]["homepage"] == "https://awesome-ai.dev"
     assert snap["items"][0]["tags"] == ["ai", "llm"]
+    assert "comprehensive open-source toolkit" in snap["items"][0]["readme_intro"]
+    assert len(snap["items"][0]["highlights"]) == 2
     # 第二个项目 403 限流时应优雅降级保留 HTML 数据
     assert snap["items"][1]["metrics"]["stars"] == 5678
     assert load_snapshot(tmp_path, "github") is not None
